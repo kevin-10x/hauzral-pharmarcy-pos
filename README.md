@@ -69,3 +69,31 @@ Before connecting billing to the actual application:
 2. Introduce tenant scope to each relevant D1 table/relation, all joins/unique constraints, branch ownership, inventory/POS/sales/suppliers/employees/customers/prescriptions/reports/settings/notifications and all exports/third-party calls. Verify every mutation and read against authenticated tenant membership and least privilege. Review data migration, backup/restore and handling of real clinical data separately; no customer/clinical data belongs in billing.
 3. Provision only an approved dedicated central test Worker/D1 store, verify the actual HTTPS transport, separate Pharmacy assertion key and Paystack test credential securely, sign/route one approved central webhook and test with synthetic records. The local fixture transport is intentionally not a public network client and pins the exact candidate.
 4. Implement reviewed real entitlement and expiry/renewal/reconciliation/refund/reversal controls only after tenant isolation is proven; never receive pharmacy sales or medical payments as Hauzral SaaS fees. Independently approve actual account/payout routing, merchant eligibility, live credentials, terms and public/commercial launch. No live-mode implementation exists in this pilot.
+
+
+## Private Popup fixture (central v0.2.0)
+
+A new explicit `central-popup-fixture` mode uses the reviewed shared candidate commit `8504408704fee24efbccb28bae8b2222d568018d` (version 0.2.0). Unpack it locally and use the existing individually provisioned synthetic owner/staff accounts:
+
+```sh
+export PHARMACY_STAGE_MODE=synthetic
+export PHARMACY_STAGE_BILLING_MODE=central-popup-fixture
+export PHARMACY_STAGE_CENTRAL_CANDIDATE_DIR=/absolute/path/to/hauzral-central-billing-popup-v2
+npm run stage:pharmacy
+```
+
+Open the same loopback UI at http://127.0.0.1:41938/login. This mode verifies exact shared Worker, envelope, catalog, auth and both migration fingerprints; it keeps a separate `pharmacy-central-popup-stage.sqlite` file with a generated synthetic encryption key, a central encrypted provider session envelope, and a separate stable logical-key table in the stage DB. Earlier v0.1 central and direct mocks remain separate; do not mix their receipts or enable automatic migration of production data.
+
+Sign in with an individual synthetic owner account, select manual M-Pesa or card and initialize one saved KSh500/30-day renewal. Initialization does **not** open a modal or complete a payment. Click **Open simulated Popup** to retrieve the provider-generated synthetic `accessCode` from the authenticated, same-origin CSRF-protected server endpoint for this exact initiating owner/reference. The central Worker enforces product/tenant/actor/email binding, test mode, encrypted code, expiry rules and immutable references. The code is absent from HTML, never logged or placed in local/session storage, and passed only in memory to a local fake SDK's one-argument `resumeTransaction(accessCode)`. No real Paystack script, iframe, provider network, SMS, OTP, payment PIN, phone number or card entry is enabled; CSP allows only same-origin scripts/connects and disallows frames.
+
+Closing the simulated Popup or receiving any success signal is not payment confirmation. Choose “Lost notification; verify later”, close/reopen the existing Popup if necessary, then explicitly click **Check saved central payment**. Only independent server verification/webhook processing changes the persisted test receipt. Provider session URL/code are cleared after verification. If the same reference has a hosted URL but no access code, a separate explicit fallback requires confirmation that payment has not completed and resumes that same simulated redirect; it never initializes another intent automatically. Missing encryption configuration, nonowner, bad reference or ambiguous intent fails closed; check the saved reference rather than starting a duplicate.
+
+An eventual approved actual HTTPS sandbox would use the documented Paystack Popup SDK (https://paystack.com/docs/v2/ke/payments/online/checkout/popup): the backend initializes and provides the access code, then an explicitly clicked client runs `new PaystackPop().resumeTransaction(accessCode)`. Configure a separately reviewed, narrow CSP for official SDK/checkout origins and real test Worker TLS, securely provision distinct assertion + encryption + Paystack test keys, use the provider's own M-Pesa prompt/PIN or issuer OTP/3DS if required, and verify actual webhook delivery and provider callback with the saved server reference. Not all payments trigger OTP. Do not add any Hauzral OTP/PIN input or collect a real card/phone. Actual provider SDK/OTP/3DS and real central D1 are **unverified here**; no public launch or real entitlement.
+
+Test the two central snapshots independently, plus the fake SDK controller and previous suites:
+
+```sh
+PHARMACY_CENTRAL_TEST_DIR=/absolute/path/to/hauzral-central-billing-candidate PHARMACY_POPUP_TEST_DIR=/absolute/path/to/hauzral-central-billing-popup-v2 npm run test:pharmacy
+```
+
+Optional actual central tests skip in hosted CI when their exact local artifact is unavailable; both passed independently locally. The Popup integration test checks code absent from HTML, encrypted central storage, exact owner-only resumption (including different signed actor in same tenant), cross-product/tenant refusal, no-key failure, same-intent fallback, restart with same code, independent verification, clearing provider access, and idempotent replay. Phone-sized browser test verifies explicit open, close/reopen, lost notification and verified receipt with no external requests or client storage. No production code or deploy settings changed.

@@ -1,12 +1,14 @@
 // Private loopback-only synthetic staging portal. Never start this on a public interface.
 import http from "node:http";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {openStore} from "./store.mjs";
 import {openCentralFixture} from "./central-fixture.mjs";
 import {initialize, callback, webhook, validSignature} from "./billing-core.ts";
 const store=openStore(), billingMode=process.env.PHARMACY_STAGE_BILLING_MODE??"direct-mock";
-if(!["direct-mock","central-fixture"].includes(billingMode))throw Error("Unknown synthetic billing mode");
-const central=billingMode==="central-fixture"?await openCentralFixture(process.env):null;
+if(!["direct-mock","central-fixture","central-popup-fixture"].includes(billingMode))throw Error("Unknown synthetic billing mode");
+const popupMode=billingMode==="central-popup-fixture";
+const central=billingMode!=="direct-mock"?await openCentralFixture(process.env):null;
 const port=Number(process.env.PHARMACY_STAGE_PORT??41938);
 if(!Number.isInteger(port)||port<0||port>65535)throw Error("Invalid local port");
 const amount=Number(process.env.PHARMACY_STAGE_PRICE_MINOR??100000);
@@ -25,11 +27,11 @@ nav{display:flex;flex-wrap:wrap;gap:.7rem;margin:1rem 0}a{color:var(--leaf);font
 .grid{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}
 form{display:flex;flex-wrap:wrap;align-items:flex-end;gap:.65rem;margin:.7rem 0}label{display:block;flex:1;min-width:130px}
 input,select,button{font:inherit;min-height:44px;border-radius:7px;border:1px solid #b2c4b8;padding:.5rem .65rem;max-width:100%}
-input,select{width:100%;background:white}button{background:var(--leaf);color:#fff;font-weight:700;cursor:pointer;min-width:90px}
+input,select{width:100%;background:white}input[type=checkbox]{width:auto;min-height:20px;margin-right:.35rem}button{background:var(--leaf);color:#fff;font-weight:700;cursor:pointer;min-width:90px}
 button.quiet{background:white;color:var(--leaf)}button.alert{background:var(--alert)}
 a:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--leaf);outline-offset:2px}
 .table{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:620px}td,th{text-align:left;padding:.75rem;border-bottom:1px solid #e2e9e4;vertical-align:top}
-.low{color:#955400;font-weight:700}.muted{color:#4c6256}.receipt{overflow-wrap:anywhere}.stack{display:block}.stack>*{display:block;margin:.7rem 0}.narrow{max-width:500px}.status{font-weight:700}.sr{position:absolute;left:-9999px}
+.low{color:#955400;font-weight:700}.muted{color:#4c6256}.receipt{overflow-wrap:anywhere}.stack{display:block}.stack>*{display:block;margin:.7rem 0}.narrow{max-width:500px}.status{font-weight:700}.sr{position:absolute;left:-9999px}dialog{width:min(440px,calc(100% - 1.5rem));border:1px solid #bbd2c4;border-radius:12px;padding:1rem;color:var(--ink)}dialog::backdrop{background:#0008}dialog button{width:100%;margin-top:.7rem}
 @media(max-width:550px){.wrap{padding:.75rem}.grid{display:block}.grid>*{margin:.6rem 0}button{flex-grow:1}form.stack label{min-width:0}nav a{padding:.4rem}}
 `;
 const csrfField=actor=>'<input type="hidden" name="csrf" value="'+esc(actor.csrf)+'">';
@@ -40,7 +42,7 @@ function page(title,body,actor=null) {
  '</header><h1>'+esc(title)+'</h1>'+body+'<footer class="muted">Private training pilot. Not the live Hauzral Pharmacy POS / Healthcare ERP; no patients, real sales, SMS or payment prompts.</footer></main></body></html>';
 }
 function send(res,status,body,headers={}){
- res.writeHead(status,{"content-type":"text/html; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff","referrer-policy":"same-origin","content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",...headers});
+ res.writeHead(status,{"content-type":"text/html; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff","referrer-policy":"same-origin","content-security-policy":"default-src 'none'; script-src 'self'; connect-src 'self'; frame-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",...headers});
  res.end(body);
 }
 const redirect=(res,location,headers={})=>send(res,303,"",{location,...headers});
@@ -86,7 +88,13 @@ function centralBilling(actor,view){
  if(receipt)html+='<p class="receipt">Verified test receipt: '+esc(receipt.reference)+' · '+esc(money(receipt.amountMinor))+'</p>';
  if(pending){
   html+='<p class="receipt">Pending central reference: '+esc(pending.reference)+'</p><p>'+ (pending.checkoutUrl?'Resume the existing simulated checkout; do not start another.':'Initialization uncertain. Verify the saved reference; do not start another payment.')+'</p>';
-  if(pending.checkoutUrl)html+='<p><a href="/central/mock/checkout?reference='+encodeURIComponent(pending.reference)+'">Resume simulated checkout</a></p>';
+  if(popupMode&&pending.ownerMayResume&&pending.popupAvailable){
+   html+='<div id="saved-popup-form">'+csrfField(actor)+'<input type="hidden" name="reference" value="'+esc(pending.reference)+'"><button type="button">Open simulated Popup</button></div><p id="popup-notice" role="status">The backend resumes this saved intent. No actual Paystack SDK is loaded.</p><script type="module" src="/stage/popup-ui.mjs"></script>';
+  }
+  if(pending.checkoutUrl&&(!popupMode||pending.ownerMayResume)){
+   if(popupMode)html+='<form method="post" action="/billing/central/fallback">'+csrfField(actor)+'<input type="hidden" name="reference" value="'+esc(pending.reference)+'"><label><input type="checkbox" name="notPaid" value="yes" required> I checked the saved reference and have not completed payment</label><button>Explicitly resume same-intent simulated redirect fallback</button></form>';
+   else html+='<p><a href="/central/mock/checkout?reference='+encodeURIComponent(pending.reference)+'">Resume simulated checkout</a></p>';
+  }
   html+='<form method="post" action="/billing/central/check">'+csrfField(actor)+'<input type="hidden" name="reference" value="'+esc(pending.reference)+'"><button>Check saved central payment</button></form>';
  }else if(!pass.active)html+='<form method="post" action="/billing/central/start">'+csrfField(actor)+'<label>Confirm your individual owner password<input type="password" name="ownerPassword" required autocomplete="current-password"></label><label>Simulate payment method<select name="channel"><option value="mobile_money">M-Pesa · manual renewal</option><option value="card">Card simulation</option></select></label><button>Start simulated central renewal</button></form>';
  html+='</section><p>No real license access is granted; pharmacy inventory remains separate.</p>';
@@ -150,6 +158,11 @@ async function handle(req,res) {
    catch{return error(res,409,"Sample SKU already exists",actor);}
    return redirect(res,"/inventory");
  }
+ if(popupMode&&method==="GET"&&["/stage/popup-ui.mjs","/stage/popup-controller.mjs"].includes(path)){
+   if(actor.role!=="owner")return error(res,403,"Billing owner role required",actor);
+   const file=path.endsWith("/popup-ui.mjs")?"popup-ui.mjs":"popup-controller.mjs";
+   return send(res,200,readFileSync(new URL(file,import.meta.url),"utf8"),{"content-type":"text/javascript; charset=utf-8"});
+ }
  if(central&&(path.startsWith("/billing")||path.startsWith("/central/")||path.startsWith("/mock")||path==="/api/billing/callback")){
    if(actor.role!=="owner")return error(res,403,"Billing owner role required",actor);
    if(path==="/billing"&&method==="GET"){
@@ -163,11 +176,34 @@ async function handle(req,res) {
      const status=await central.operate(actor,"status",{});
      if(status.status!==200)return error(res,status.status,status.body.error,actor);
      if(status.body.testPass.active||status.body.pending)return redirect(res,"/billing");
-     let key;try{key=store.centralKey(actor,channel,status.body);}catch{return error(res,409,"Existing request must be verified",actor);}
+     let key;try{key=store.centralKey(actor,channel,status.body,popupMode);}catch{return error(res,409,"Existing request must be verified",actor);}
      const r=await central.operate(actor,"checkout",{idempotencyKey:key,channel});
      // Even on an ambiguous response, do not create another checkout. Show the saved reference.
      if(r.status!==200)return redirect(res,"/billing");
-     return redirect(res,r.body.pending?.checkoutUrl?"/central/mock/checkout?reference="+encodeURIComponent(r.body.pending.reference):"/billing");
+     return redirect(res,!popupMode&&r.body.pending?.checkoutUrl?"/central/mock/checkout?reference="+encodeURIComponent(r.body.pending.reference):"/billing");
+   }
+   if(path==="/billing/central/fallback"&&method==="POST"&&popupMode){
+     if([...f.keys()].some(k=>!["csrf","reference","notPaid"].includes(k))||f.getAll("notPaid").length!==1||f.get("notPaid")!=="yes")return error(res,400,"Confirm the saved payment was not completed",actor);
+     const ref=formField(f,"reference",60),status=await central.operate(actor,"status",{}),pending=status.body.pending;
+     if(status.status!==200||pending?.reference!==ref||!pending.ownerMayResume||!pending.checkoutUrl||pending.status!=="awaiting-verification")return error(res,404,"Saved fallback unavailable",actor);
+     return redirect(res,"/central/mock/checkout?reference="+encodeURIComponent(ref));
+   }
+   if(path==="/billing/central/popup"&&method==="POST"&&popupMode){
+     if([...f.keys()].some(k=>!["csrf","reference"].includes(k)))return error(res,400,"Unexpected billing fields",actor);
+     const ref=formField(f,"reference",60),status=await central.operate(actor,"status",{}),pending=status.body.pending;
+     if(status.status!==200||pending?.reference!==ref||pending.ownerMayResume!==true||pending.popupAvailable!==true||
+       pending.status!=="awaiting-verification"||!/^(?!sk_|pk_|whsec_)[A-Za-z0-9_-]{8,128}$/.test(pending.accessCode??""))
+       return send(res,403,JSON.stringify({error:"Popup unavailable; check saved payment"}),{"content-type":"application/json"});
+     return send(res,200,JSON.stringify({mode:"test",product:"pharmacy-pos",productionEntitlement:false,reference:ref,ownerMayResume:true,popupAvailable:true,accessCode:pending.accessCode}),{"content-type":"application/json"});
+   }
+   if(path==="/central/mock/popup-complete"&&method==="POST"&&popupMode){
+     if([...f.keys()].some(k=>!["csrf","reference","delivery"].includes(k)))return error(res,400,"Unexpected fixture fields",actor);
+     const ref=formField(f,"reference",60),delivery=formField(f,"delivery",10),status=await central.operate(actor,"status",{}),pending=status.body.pending;
+     if(status.status!==200||pending?.reference!==ref||!pending.ownerMayResume||!pending.popupAvailable||!["normal","lost"].includes(delivery))
+       return send(res,403,JSON.stringify({error:"Synthetic Popup unavailable"}),{"content-type":"application/json"});
+     return await central.complete(actor,ref,delivery)?
+       send(res,200,JSON.stringify({received:true,reference:ref,productionEntitlement:false}),{"content-type":"application/json"}):
+       send(res,503,JSON.stringify({error:"Synthetic signal unavailable; verify reference"}),{"content-type":"application/json"});
    }
    if(path==="/billing/central/check"&&method==="POST"){
      if([...f.keys()].some(k=>!["csrf","reference"].includes(k)))return error(res,400,"Unexpected billing fields",actor);
@@ -177,7 +213,7 @@ async function handle(req,res) {
    if(path==="/central/mock/checkout"||path==="/central/mock/complete"){
      const ref=method==="POST"?f.get("reference"):url.searchParams.get("reference");
      const status=await central.operate(actor,"status",{});
-     if(status.status!==200||status.body.pending?.reference!==ref||!status.body.pending.checkoutUrl)return error(res,404,"Unknown central fixture reference",actor);
+     if(status.status!==200||status.body.pending?.reference!==ref||!status.body.pending.checkoutUrl||(popupMode&&!status.body.pending.ownerMayResume))return error(res,404,"Unknown central fixture reference",actor);
      if(path.endsWith("/checkout")&&method==="GET")return send(res,200,page("Simulated central checkout",'<section class="card"><p>'+esc(money(status.body.amountMinor))+' / 30 days software license only · '+esc(status.body.pending.channel==="mobile_money"?"M-Pesa manual":"card")+' simulation. No real phone/card, SMS, OTP or STK prompt is sent. In a future approved hosted checkout, confirm any M-Pesa STK/PIN or card issuer OTP/3-D Secure challenge only with the provider. Wait for server-verified payment; if interrupted, check the saved reference rather than paying again.</p><form method="post" action="/central/mock/complete">'+csrfField(actor)+'<input type="hidden" name="reference" value="'+esc(ref)+'"><label>Connectivity scenario<select name="delivery"><option value="normal">Normal synthetic notification</option><option value="lost">Lost notification; verify later</option></select></label><button>Simulate successful test payment</button></form></section>',actor));
      if(path.endsWith("/complete")&&method==="POST"){
        if(!["normal","lost"].includes(f.get("delivery")))return error(res,400,"Invalid simulation",actor);

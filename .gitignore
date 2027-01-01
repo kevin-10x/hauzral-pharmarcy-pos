@@ -13,3 +13,4 @@ bun.lock
 # Private synthetic stage database and local session files
 pharmacy-stage.sqlite*
 pharmacy-central-stage.sqlite*
+pharmacy-central-popup-stage.sqlite*

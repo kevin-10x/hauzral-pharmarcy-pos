@@ -16,22 +16,30 @@ function token(identity,key,now){
 }
 const channelOK=v=>["card","mobile_money"].includes(v);
 const dateOK=v=>typeof v==="string"&&Number.isFinite(Date.parse(v));
-function safeView(b){
+const validCode=v=>typeof v==="string"&&/^(?!sk_|pk_|whsec_)[A-Za-z0-9_-]{8,128}$/.test(v);
+function safeView(b,popupContract){
  if(!b||b.mode!=="test"||b.product!==PRODUCT||b.priceStatus!=="approved-private-test-only"||b.amountMinor!==50000||b.currency!=="KES"||b.intervalDays!==30||b.autoRenew!==false||b.productionEntitlement!==false||typeof b.testPass?.active!=="boolean"||
    !(b.testPass.expiresAt===null||dateOK(b.testPass.expiresAt)))return null;
  const receipt=b.receipt;
  if(receipt!==null&&(!referenceOK(receipt?.reference)||receipt.amountMinor!==50000||receipt.currency!=="KES"||!channelOK(receipt.channel)||!dateOK(receipt.verifiedAt)))return null;
  const pending=b.pending;
  if(pending!==null&&(!referenceOK(pending?.reference)||pending.amountMinor!==50000||!channelOK(pending.channel)||
-   !["awaiting-verification","initialization-uncertain"].includes(pending.status)||
-   !(pending.checkoutUrl===null||pending.checkoutUrl==="https://checkout.paystack.com/local-"+pending.reference)))return null;
+   !["awaiting-verification","initialization-uncertain"].includes(pending.status)))return null;
+ if(pending&&popupContract){
+  if(pending.currency!=="KES"||typeof pending.ownerMayResume!=="boolean"||typeof pending.popupAvailable!=="boolean"||
+   !(pending.accessCode===null||validCode(pending.accessCode))||
+   !(pending.checkoutUrl===null||/^https:\/\/checkout\.paystack\.com\/[A-Za-z0-9_-]{8,128}$/.test(pending.checkoutUrl))||
+   (!pending.ownerMayResume&&(pending.checkoutUrl!==null||pending.accessCode!==null||pending.popupAvailable))||
+   (pending.popupAvailable&&(!pending.ownerMayResume||!validCode(pending.accessCode)||!pending.checkoutUrl))||
+   (!pending.popupAvailable&&pending.accessCode!==null))return null;
+ }else if(pending&&!(pending.checkoutUrl===null||pending.checkoutUrl==="https://checkout.paystack.com/local-"+pending.reference))return null;
  if(b.testPass.active&&(!receipt||!b.testPass.expiresAt))return null;
  return {mode:"test",product:PRODUCT,amountMinor:50000,currency:"KES",intervalDays:30,autoRenew:false,productionEntitlement:false,
   testPass:{active:b.testPass.active,expiresAt:b.testPass.expiresAt},receipt:receipt?{reference:receipt.reference,amountMinor:receipt.amountMinor,channel:receipt.channel,verifiedAt:receipt.verifiedAt}:null,
-  pending:pending?{reference:pending.reference,checkoutUrl:pending.checkoutUrl,channel:pending.channel,status:pending.status}:null,
+  pending:pending?{reference:pending.reference,checkoutUrl:pending.checkoutUrl,channel:pending.channel,status:pending.status,...(popupContract?{accessCode:pending.accessCode,ownerMayResume:pending.ownerMayResume,popupAvailable:pending.popupAvailable}: {})}:null,
   ...(b.verification==="confirmed"||b.verification==="pending"?{verification:b.verification}:{})};
 }
-export function createPharmacyCentralAdapter({assertionKey,requestCentral,clock=()=>Math.floor(Date.now()/1000)}){
+export function createPharmacyCentralAdapter({assertionKey,requestCentral,popupContract=false,clock=()=>Math.floor(Date.now()/1000)}){
  return async function operate(actor,action,payload={}){
   const identity=pharmacyIdentity(actor);
   if(!identity)return response(403,{error:"Synthetic pharmacy owner required"});
@@ -43,7 +51,7 @@ export function createPharmacyCentralAdapter({assertionKey,requestCentral,clock=
   try{
    const r=await requestCentral(new Request("https://billing.example.test/v1/products/"+PRODUCT+"/"+action,{method:"POST",headers:{authorization:"Bearer "+token(identity,assertionKey,clock()),"content-type":"application/json"},body:JSON.stringify(payload)}));
    if(!r.ok)return response(r.status,{error:"Central test billing unavailable or reference not accessible"});
-   const b=safeView(await r.json());
+   const b=safeView(await r.json(),popupContract);
    return b?response(200,b):response(503,{error:"Unexpected central test response; no access granted"});
   }catch{return response(503,{error:"Central test billing unavailable; check saved reference"});}
  };
