@@ -15,6 +15,7 @@ import {
 import toast from 'react-hot-toast'
 import { get, post, put } from '../utils/api'
 import { useAuth } from '../context/AuthContext'
+import DhaReadiness from '../components/DhaReadiness'
 
 type Tab = 'general' | 'financial' | 'inventory' | 'notifications' | 'compliance'
 
@@ -368,6 +369,7 @@ export default function Settings() {
 
         {activeTab === 'compliance' && (
           <div className="space-y-6">
+            {user?.role==='admin'&&<DhaReadiness/>}
             <div className="bg-white rounded-xl border border-gray-200 p-6 space-y-5">
               <h3 className="text-lg font-semibold text-gray-900">KRA eTIMS Integration</h3>
               <div className="flex items-center justify-between p-4 bg-gray-50 rounded-lg">

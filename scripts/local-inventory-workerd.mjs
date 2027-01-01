@@ -7,11 +7,11 @@ import {schemaStatements} from '../server/database/schema.js';
 import {hashPassword} from '../server/security/password.js';
 
 const {outputFiles}=await build({entryPoints:['server/worker.js'],bundle:true,external:['node:crypto'],format:'esm',platform:'browser',target:'es2022',write:false});
-const mf=new Miniflare(convertV4MiniflareOptions({host:'127.0.0.1',port:0,modules:true,script:outputFiles[0].text,compatibilityDate:'2025-01-01',compatibilityFlags:['nodejs_compat'],d1Databases:{DB:'00000000-0000-4000-8000-000000000003'},bindings:{PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_INSTALLATION_ID:'inventory-test',PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false'}}));
+const mf=new Miniflare(convertV4MiniflareOptions({host:'127.0.0.1',port:0,modules:true,script:outputFiles[0].text,compatibilityDate:'2025-01-01',compatibilityFlags:['nodejs_compat'],d1Databases:{DB:'00000000-0000-4000-8000-000000000003'},bindings:{PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_DHA_MODE:'required-v1',PHARMACY_AUDIT_KEY:randomBytes(32).toString('hex'),PHARMACY_INSTALLATION_ID:'inventory-test',PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false'}}));
 try{
  const db=await mf.getD1Database('DB');
  await db.batch(schemaStatements.map(s=>db.prepare(s)));
- for(const file of ['0001_secure_installation.sql','0002_clinical.sql','0003_inventory.sql','0004_payments.sql','0005_query_indexes.sql']){
+ for(const file of ['0001_secure_installation.sql','0002_clinical.sql','0003_inventory.sql','0004_payments.sql','0005_query_indexes.sql','0006_dha_audit.sql']){
    const migration=readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8');
    let statements=[],acc='',inTrigger=false;
    for(const line of migration.split('\n')){
@@ -34,7 +34,7 @@ try{
    db.prepare("INSERT INTO batches(id,medicine_id,batch_number,quantity,initial_quantity,purchase_price,selling_price,expiry_date,supplier_id,branch_id,status) VALUES(1,1,'LEGACY-UNASSIGNED',5,5,20,70,'2099-12-31',1,NULL,'active'),(2,1,'EXPIRED',5,5,20,70,'2000-01-01',1,1,'active'),(3,1,'SECOND-BRANCH',7,7,20,70,'2099-12-31',1,2,'active')")
  ]);
  const request=async(path,{method='GET',body,token}={})=>{
-   const r=await mf.dispatchFetch('http://localhost/api'+path,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
+   const r=await mf.dispatchFetch('https://localhost/api'+path,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
    return {status:r.status,body:await r.json()};
  };
  const expect=async(p,options,code)=>{const r=await request(p,options);assert.equal(r.status,code,JSON.stringify(r));return r.body;};

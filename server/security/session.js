@@ -1,5 +1,6 @@
 import {hashPassword, verifyPassword} from './password.js';
 import { json } from '../utils/d1.js';
+import { auditedBatch,auditedWrite,auditSetActor } from './dha-audit.js';
 
 import { VERIFIED_SESSION } from './identity.js';
 export { VERIFIED_SESSION };
@@ -64,7 +65,8 @@ async function issue(c,u){
   const token='hp1.'+randomToken();
   const hash=await hmac(c.secret,'session:'+c.id+':'+token);
   const ts=now(), expiry=ts+8*3600;
-  await c.db.batch([
+  auditSetActor(c.audit,u);
+  await auditedBatch(c,'account.login','auth',u.id,[
     stmt(c.db,'INSERT INTO pharmacy_sessions(token_hash,installation_id,user_id,expires_at) VALUES(?,?,?,?)',[hash,c.id,u.id,expiry]),
     stmt(c.db,'UPDATE users SET last_login=? WHERE id=?',[new Date().toISOString(),u.id]),
     stmt(c.db,'INSERT INTO pharmacy_security_audit(user_id,event,occurred_at) VALUES(?,?,?)',[u.id,'sign_in',ts]),
@@ -93,10 +95,10 @@ export async function authApi(request,c,path,s){
   if(['google','reset-password','set-pin'].includes(segment))return unavailable();
   if(!s)return json({error:'Sign in required.'},401);
   if(m==='POST'&&segment==='logout'){
-    await write(c.db,'DELETE FROM pharmacy_sessions WHERE token_hash=?',[s.hash]);return json({success:true});
+    await auditedWrite(c,'account.logout','auth',s.id,stmt(c.db,'DELETE FROM pharmacy_sessions WHERE token_hash=?',[s.hash]));return json({success:true});
   }
   if(m==='POST'&&segment==='lock'){
-    await write(c.db,'UPDATE pharmacy_sessions SET locked=1 WHERE token_hash=?',[s.hash]);return json({success:true});
+    await auditedWrite(c,'account.lock','auth',s.id,stmt(c.db,'UPDATE pharmacy_sessions SET locked=1 WHERE token_hash=?',[s.hash]));return json({success:true});
   }
   if(m==='POST'&&segment==='unlock'){
     const b=await request.json().catch(()=>null);
@@ -105,7 +107,7 @@ export async function authApi(request,c,path,s){
     if(!await limit(c,request,s.username.toLowerCase()))return json({error:'Too many attempts.'},429);
     const u=await row(c.db,'SELECT * FROM users WHERE id=? AND is_active=1',[s.id]);
     if(!await verifyPassword(b.password,u?.password))return generic();
-    await write(c.db,'UPDATE pharmacy_sessions SET locked=0 WHERE token_hash=?',[s.hash]);
+    await auditedWrite(c,'account.unlock','auth',s.id,stmt(c.db,'UPDATE pharmacy_sessions SET locked=0 WHERE token_hash=?',[s.hash]));
     return json({token:rawToken(request),user:safeUser(u),success:true});
   }
   if(s.locked)return json({error:'Station locked.'},423);
@@ -121,7 +123,7 @@ export async function authApi(request,c,path,s){
     const b=await request.json().catch(()=>null); const username=cleanString(b?.username,80),name=cleanString(b?.full_name),role=b?.role;
     if(!/^[a-zA-Z0-9_.-]{3,80}$/.test(username)||!name||!ROLES.has(role)||!passwordOk(b?.password))return json({error:'Provide a unique username, name, valid role and password of at least 12 characters (maximum 72 bytes).'},400);
     const password=await hashPassword(b.password),ts=now();
-    try{await c.db.batch([
+    try{await auditedBatch(c,'account.register','employees',null,[
       stmt(c.db,'INSERT INTO users(username,password,full_name,role,email,phone,is_active,created_at) VALUES(?,?,?,?,?,?,1,?)',[username,password,name,role,cleanString(b.email)||null,cleanString(b.phone,32)||null,new Date().toISOString()]),
       stmt(c.db,'INSERT INTO pharmacy_staff_access(user_id,installation_id,enabled,enrolled_at) SELECT id,?,1,? FROM users WHERE username=?',[c.id,ts,username]),
       stmt(c.db,'INSERT INTO pharmacy_security_audit(user_id,event,occurred_at) VALUES(?,?,?)',[s.id,'staff_created',ts])
@@ -142,7 +144,7 @@ export async function authApi(request,c,path,s){
     if(b.password!==undefined&&!passwordOk(b.password))return json({error:'Password must be at least 12 characters (maximum 72 bytes).'},400);
     const active=b.is_active===undefined?u.is_active:Number(!!b.is_active),role=b.role??u.role;
     const pwd=b.password?await hashPassword(b.password):u.password;
-    try{await c.db.batch([
+    try{await auditedBatch(c,'account.update','employees',id,[
       stmt(c.db,'UPDATE users SET full_name=?,role=?,is_active=?,email=?,phone=?,password=?,reset_token=NULL,reset_expires=NULL,pin=NULL,updated_at=? WHERE id=?',[cleanString(b.full_name)||u.full_name,role,active,b.email!==undefined?cleanString(b.email)||null:u.email,b.phone!==undefined?cleanString(b.phone,32)||null:u.phone,pwd,new Date().toISOString(),id]),
       stmt(c.db,'UPDATE pharmacy_staff_access SET enabled=? WHERE user_id=? AND installation_id=?',[active,id,c.id]),
       stmt(c.db,'DELETE FROM pharmacy_sessions WHERE user_id=?',[id]),

@@ -1,4 +1,5 @@
 import { json } from '../utils/d1.js';
+import { auditedBatch } from './dha-audit.js';
 import { hmac, row, rows, stmt } from './session.js';
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MAX=100000000;
@@ -104,7 +105,7 @@ export async function cashSale(request,c,s){
   }
   ops.push(stmt(c.db,`INSERT INTO payments(sale_id,amount,method,reference,status,created_at) VALUES(${xid()},?,'cash',?,'completed',?)`,[s.id,id,total/100,'CASH-'+invoice,stamp]),
     stmt(c.db,'INSERT INTO pharmacy_security_audit(user_id,event,occurred_at) VALUES(?,?,?)',[s.id,'cash_sale_committed',Math.floor(Date.now()/1000)]));
-  try{await c.db.batch(ops);}catch{
+  try{await auditedBatch(c,'cash.sale','pos',id,ops);}catch{
     // Do not assume timeout/failure means no commit. Recover the exact idempotency key instead.
     const duplicate=await row(c.db,'SELECT fingerprint FROM pharmacy_cash_intents WHERE user_id=? AND request_id=?',[s.id,id]);
     if(duplicate?.fingerprint===fingerprint){const r=await receipt(c,s,id);if(r)return json(r);}

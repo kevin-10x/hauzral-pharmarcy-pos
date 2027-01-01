@@ -4,6 +4,8 @@ import { cashSale, cashReceipt } from './cash-sale.js';
 import { clinicalApi, clinicalEnabled } from './clinical.js';
 import { retailConfig, retailApi, retailWebhook } from './retail-payment.js';
 import { secureInventory } from './inventory.js';
+import {createAudit,auditHead,auditSetActor,auditRoute,auditAttempt,auditOutcome} from './dha-audit.js';
+import {dhaApi} from './dha-readiness.js';
 import { medicineRoutes } from '../routes/medicines.js';
 import { inventoryRoutes } from '../routes/inventory.js';
 import { posRoutes } from '../routes/pos.js';
@@ -44,6 +46,7 @@ export function secureResponse(r){
 export async function secureApi(request,env){
   try{
     const url=new URL(request.url);
+    if(env.PHARMACY_DHA_MODE==='required-v1'&&url.protocol!=='https:')return secureResponse(json({error:'HTTPS is required.'},400));
     const origin=request.headers.get('origin');
     if(origin&&origin!==url.origin)return secureResponse(json({error:'Cross-origin request denied.'},403));
     if(request.method==='OPTIONS')return secureResponse(new Response(null,{status:204}));
@@ -60,23 +63,34 @@ export async function secureApi(request,env){
     const parts=url.pathname.split('/').filter(Boolean);
     if(parts[0]!=='api')return secureResponse(json({error:'Not found.'},404));
     const key=parts[1],rest=parts.slice(2),path='/'+rest.join('/');
-    const c=config(env);
-    if(key==='health'&&parts.length===2&&request.method==='GET'){
-      const available=await ready(c);return secureResponse(json({status:available?'ok':'locked',data_access:available?'configured':'locked',deployment_model:'single-pharmacy',live_payments:available&&!!await retailConfig(c,env),clinical_writes:available&&env.PHARMACY_CLINICAL_MODE==='pharmacist-verified-v1'},available?200:503));
-    }
-    if(key==='auth'&&path==='/config'&&request.method==='GET')return secureResponse(json({demo_mode:false,google_client_id:null,needs_setup:false,medical_ai:false,retail_methods:['cash'],data_access:await ready(c)?'configured':'locked'}));
-    if(key==='retail'&&path==='/webhook'&&request.method==='POST'){
-      if(!await ready(c))return secureResponse(held());
-      return secureResponse(await retailWebhook(request,c,env));
-    }
     const publicAuth=key==='auth'&&request.method==='POST'&&['/login','/forgot-password'].includes(path);
-    // Reject anonymous requests before reading any operational table.
-    if(!publicAuth&&!rawToken(request))return secureResponse(json({error:'Sign in required.'},401));
-    if(!await ready(c))return secureResponse(json({error:'This pharmacy is locked until its administrator completes security setup.'},503));
+    const health=key==='health'&&parts.length===2&&request.method==='GET';
+    const authConfig=key==='auth'&&path==='/config'&&request.method==='GET';
+    const webhook=key==='retail'&&path==='/webhook'&&request.method==='POST';
+    if(!publicAuth&&!health&&!authConfig&&!webhook&&!rawToken(request))return secureResponse(json({error:'Sign in required.'},401));
+    const c=config(env);
+    const dhaRequired=env.PHARMACY_DHA_MODE==='required-v1';
+    let auditConfigured=false;
+    if(dhaRequired&&c&&await ready(c)){try{c.audit=await createAudit(c,env);await auditHead(c.audit);auditConfigured=true;}catch{return secureResponse(json({status:'locked',error:'DHA audit configuration or integrity is unavailable.'},503));}}
+    if(key==='health'&&parts.length===2&&request.method==='GET'){
+      const available=await ready(c)&&auditConfigured;return secureResponse(json({status:available?'ok':'locked',data_access:available?'configured':'locked',deployment_model:'single-pharmacy',live_payments:available&&!!await retailConfig(c,env),clinical_writes:available&&env.PHARMACY_CLINICAL_MODE==='pharmacist-verified-v1',dha_audit:auditConfigured,dha_mode:dhaRequired?'required-v1':'not-enabled',dha_certified:false},available?200:503));
+    }
+    if(key==='auth'&&path==='/config'&&request.method==='GET')return secureResponse(json({demo_mode:false,google_client_id:null,needs_setup:false,medical_ai:false,retail_methods:['cash'],data_access:await ready(c)&&auditConfigured?'configured':'locked'}));
+    if(webhook){
+      if(!await ready(c)||!c?.audit)return secureResponse(held());
+      auditSetActor(c.audit,null,'service');auditRoute(c.audit,key,rest,request.method);await auditAttempt(c.audit);
+      return secureResponse(await auditOutcome(c.audit,await retailWebhook(request,c,env)));
+    }
+    if(!await ready(c)||!c?.audit)return secureResponse(json({error:'This pharmacy is locked until its administrator completes security setup.'},503));
     const s=await session(request,c);
+    auditSetActor(c.audit,s);auditRoute(c.audit,key,rest,request.method);
+    let loginIdentifier=null;if(publicAuth&&path==='/login'){const b=await request.clone().json().catch(()=>null);loginIdentifier=typeof b?.username==='string'?b.username:null;}
+    await auditAttempt(c.audit,{loginIdentifier});
+    const dispatch=async()=>{
     if(key==='auth')return secureResponse(await authApi(request,c,path,s));
     if(!s)return secureResponse(json({error:'Session expired or revoked.'},401));
     if(s.locked)return secureResponse(json({error:'Station locked.'},423));
+    if(key==='dha')return secureResponse(await dhaApi(request,c,s,path,env));
     if(key==='retail')return secureResponse(await retailApi(request,c,env,s,path));
     if(key==='employees'){
       if(s.role!=='admin')return secureResponse(deny());
@@ -123,6 +137,9 @@ export async function secureApi(request,env){
     if(!readRoutes[key]||!allowedRead(s.role,key,path))return secureResponse(deny());
     const scoped={...env,[VERIFIED_SESSION]:{id:s.id,username:s.username,role:s.role,full_name:s.full_name}};
     return secureResponse(await readRoutes[key](request,scoped,path,c.db));
+    };
+    let result;try{result=await dispatch();}catch{result=secureResponse(json({error:'Unable to complete the request safely. Contact the pharmacy administrator.'},503));}
+    return secureResponse(await auditOutcome(c.audit,result));
   }catch{
     // Never reveal SQL, provider secrets, stack traces, account details or patient values.
     return secureResponse(json({error:'Unable to complete the request safely. Contact the pharmacy administrator.'},503));

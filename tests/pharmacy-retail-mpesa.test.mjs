@@ -7,7 +7,7 @@ import {hashPassword} from '../server/security/password.js';
 import { schemaStatements } from '../server/database/schema.js';
 import { adapter } from '../server/security/sqlite-adapter.js';
 import worker from '../server/worker.js';
-const migration=['0001_secure_installation','0002_clinical','0003_inventory','0004_payments','0005_query_indexes'].map(n=>readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8')).join('\n');
+const migration=['0001_secure_installation','0002_clinical','0003_inventory','0004_payments','0005_query_indexes','0006_dha_audit'].map(n=>readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8')).join('\n');
 const password='synthetic-staff-test-passphrase';
 const pHash=await hashPassword(password);
 function fixture(id='pharmacy-test'){
@@ -28,7 +28,7 @@ function fixture(id='pharmacy-test'){
       VALUES(1,1,'TEST-A',5,5,20,70,'2099-01-01',1,'active'),(2,2,'TEST-RX',5,5,2,10,'2099-01-01',1,'active');
     INSERT INTO customers(id,name,medical_notes,allergies) VALUES(1,'Fictional patient','Synthetic confidential note','Synthetic allergy');
   `);
-  const env={DB:adapter(sql),PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_INSTALLATION_ID:id,PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false'};
+  const env={DB:adapter(sql),PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_DHA_MODE:'required-v1',PHARMACY_AUDIT_KEY:randomBytes(32).toString('hex'),PHARMACY_INSTALLATION_ID:id,PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false'};
   function req(path,{method='GET',body,token,origin='https://pharmacy.test',environment=env}={}){
     return worker.fetch(new Request('https://pharmacy.test/api'+path,{method,headers:{origin,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})}),environment);
   }

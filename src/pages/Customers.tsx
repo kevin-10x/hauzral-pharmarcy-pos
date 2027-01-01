@@ -21,7 +21,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Loader2,
-  Download,
   Users,
   ArrowUpDown,
 } from 'lucide-react'
@@ -115,7 +114,6 @@ export default function Customers() {
   const [editingId, setEditingId] = useState<number | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [deleting, setDeleting] = useState(false)
-  const [exporting, setExporting] = useState(false)
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -245,53 +243,6 @@ export default function Customers() {
     }
   }
 
-  const handleExportCsv = async () => {
-    setExporting(true)
-    try {
-      const params = new URLSearchParams({
-        page: '1',
-        limit: '200',
-        filter,
-        sort_by: sortBy,
-        sort_dir: sortDir,
-      })
-      if (debouncedSearch) params.set('search', debouncedSearch)
-      const res = await get<CustomersResponse | Customer[]>(`/customers?${params.toString()}`)
-      const list = Array.isArray(res) ? res : res.customers || []
-      const headers = ['ID', 'Name', 'Phone', 'Email', 'Insurance Provider', 'Insurance Number', 'Allergies', 'Loyalty Points', 'Total Purchases (KSh)', 'Prescriptions']
-      const rows = list.map((c) => [
-        c.id,
-        c.name,
-        c.phone,
-        c.email || '',
-        c.insurance_provider || '',
-        c.insurance_number || '',
-        isMeaningfulAllergy(c.allergies) ? c.allergies : '',
-        c.loyalty_points || 0,
-        c.total_purchases || 0,
-        c.prescription_count || 0,
-      ])
-      const csv = [
-        headers.map(escapeCsvCell).join(','),
-        ...rows.map((r) => r.map(escapeCsvCell).join(',')),
-      ].join('\n')
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = `customers-${filter}-${new Date().toISOString().split('T')[0]}.csv`
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      URL.revokeObjectURL(url)
-      toast.success(`Exported ${list.length} customer record(s)`)
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Export failed')
-    } finally {
-      setExporting(false)
-    }
-  }
-
   const filterTabs: { key: FilterKey; label: string; count?: number }[] = [
     { key: 'all', label: 'All', count: summary.total_customers },
     { key: 'insured', label: 'Insured', count: summary.insured_count },
@@ -308,15 +259,7 @@ export default function Customers() {
           <p className="mt-0.5 text-sm text-slate-500">Patient profiles, allergies, insurance, and purchase history</p>
         </div>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleExportCsv}
-            disabled={exporting}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 shadow-xs transition hover:bg-slate-50 disabled:opacity-50"
-          >
-            {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-            Export CSV
-          </button>
+          <p className="text-xs text-slate-500">Bulk sensitive patient export requires separate safeguards.</p>
           <button
             type="button"
             onClick={openAddModal}
@@ -460,7 +403,7 @@ export default function Customers() {
                             <span className="font-semibold text-slate-900">{customer.name}</span>
                             {allergyFlag && (
                               <span
-                                title={`Allergy: ${customer.allergies}`}
+                                title="Allergy flag; open the authorized patient detail"
                                 className="inline-flex items-center gap-1 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-700"
                               >
                                 <AlertTriangle className="h-3 w-3" />
@@ -468,7 +411,7 @@ export default function Customers() {
                               </span>
                             )}
                           </div>
-                          {customer.email && <p className="text-xs text-slate-500">{customer.email}</p>}
+
                         </td>
                         <td className="px-5 py-3 text-slate-700">{customer.phone || '-'}</td>
                         <td className="px-5 py-3">

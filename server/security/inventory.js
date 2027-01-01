@@ -1,4 +1,5 @@
 import { json } from '../utils/d1.js';
+import { auditedWrite } from './dha-audit.js';
 import { hmac, row, rows, stmt } from './session.js';
 
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -38,7 +39,7 @@ export async function secureInventory(request,c,s,path) {
     if(!UUID.test(id)||b?.confirm_abandon!==true)return invalid('Confirm cancellation of an unrecorded operation reference.');
     const prior=await receipt(c,s,id);
     if(prior)return json(safeReceipt(prior));
-    try{await stmt(c.db,'INSERT INTO pharmacy_inventory_abandoned(request_id,user_id) VALUES(?,?)',[id,s.id]).run();}
+    try{await auditedWrite(c,'inventory.abandon','inventory',id,stmt(c.db,'INSERT INTO pharmacy_inventory_abandoned(request_id,user_id) VALUES(?,?)',[id,s.id]));}
     catch{
       const r=await receipt(c,s,id);
       if(r)return json(safeReceipt(r));
@@ -101,11 +102,11 @@ export async function secureInventory(request,c,s,path) {
   const after=before+(operation==='decrease'?-b.quantity:b.quantity);
   if(!Number.isSafeInteger(before)||before<0||before>100000000||after<0||after>100000000)return invalid('This adjustment would produce invalid or negative stock.');
   try{
-    await stmt(c.db,`INSERT INTO pharmacy_inventory_operations
+    await auditedWrite(c,operation==='stock_in'?'inventory.receive':'inventory.adjust','inventory',id,stmt(c.db,`INSERT INTO pharmacy_inventory_operations
       (request_id,user_id,fingerprint,operation,medicine_id,existing_batch_id,branch_id,batch_number,supplier_id,
       external_receipt,expiry_date,purchase_price_minor,selling_price_minor,quantity,before_quantity,after_quantity,reason)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [id,s.id,fingerprint,operation,b.medicine_id,existing,b.branch_id,lot,supplier,external,expiry,purchase,selling,b.quantity,before,after,reason]).run();
+      [id,s.id,fingerprint,operation,b.medicine_id,existing,b.branch_id,lot,supplier,external,expiry,purchase,selling,b.quantity,before,after,reason]));
   }catch{
     const r=await receipt(c,s,id);
     if(r)return replay(r,fingerprint);

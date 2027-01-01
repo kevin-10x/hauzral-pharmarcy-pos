@@ -1,4 +1,5 @@
 import {json} from '../utils/d1.js';
+import {auditedBatch} from './dha-audit.js';
 import {hmac,row,rows,stmt} from './session.js';
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const integer=(n,max=Number.MAX_SAFE_INTEGER)=>Number.isSafeInteger(n)&&n>0&&n<=max;
@@ -66,7 +67,7 @@ async function register(request,c,s){
     ...items.map(i=>stmt(c.db,`INSERT INTO prescription_items(prescription_id,medicine_id,dosage,frequency,duration,quantity_prescribed,quantity_dispensed,notes) VALUES(${rxid},?,?,?,?,?,0,?)`,[s.id,id,i.mid,i.dose,i.freq,i.duration,i.q,i.note||null])),
     stmt(c.db,'INSERT INTO pharmacy_security_audit(user_id,event,occurred_at) VALUES(?,?,?)',[s.id,'verified_prescription_registered',ts()])
   ];
-  try{await c.db.batch(ops);}catch{
+  try{await auditedBatch(c,'rx.register','prescriptions',id,ops);}catch{
     const found=await row(c.db,'SELECT prescription_id,fingerprint FROM pharmacy_rx_create_intents WHERE user_id=? AND request_id=?',[s.id,id]);
     return found?.fingerprint===fingerprint&&found.prescription_id?json(await clinicalRx(c,found.prescription_id)):fail('Prescription not confirmed. Check the original reference before retrying; the reference may already exist.',409);
   }
@@ -146,7 +147,7 @@ async function dispense(request,c,s,id){
   );
   ops.push(stmt(c.db,`INSERT INTO payments(sale_id,amount,method,reference,status,created_at) VALUES(${saleId},?,'cash',?,'completed',?)`,[inv,p.total/100,'CASH-'+inv,stamp]),
     stmt(c.db,'INSERT INTO pharmacy_security_audit(user_id,event,occurred_at) VALUES(?,?,?)',[s.id,'prescription_dispense_committed',ts()]));
-  try{await c.db.batch(ops)}catch{
+  try{await auditedBatch(c,'rx.dispense','prescriptions',id,ops)}catch{
     const duplicate=await row(c.db,'SELECT fingerprint FROM pharmacy_rx_dispenses WHERE user_id=? AND request_id=?',[s.id,requestId]);
     if(duplicate?.fingerprint===fingerprint){const r=await committed(c,s,id,requestId);if(r)return json(r);}
     return fail('Dispense not confirmed. Check this exact receipt reference before retrying. Never release stock twice.',409);
@@ -176,7 +177,7 @@ export async function clinicalApi(request,c,s,path,env){
   if(m[2]==='close'){
     const b=await request.json().catch(()=>null),reason=clean(b?.reason,500);
     if(!reason)return fail('A cancellation reason is required.');
-    try{await c.db.batch([stmt(c.db,'INSERT INTO pharmacy_rx_closures(prescription_id,user_id,reason,closed_at) VALUES(?,?,?,?)',[id,s.id,reason,ts()]),stmt(c.db,'INSERT INTO pharmacy_security_audit(user_id,event,occurred_at) VALUES(?,?,?)',[s.id,'prescription_cancelled',ts()])]);}
+    try{await auditedBatch(c,'rx.cancel','prescriptions',id,[stmt(c.db,'INSERT INTO pharmacy_rx_closures(prescription_id,user_id,reason,closed_at) VALUES(?,?,?,?)',[id,s.id,reason,ts()]),stmt(c.db,'INSERT INTO pharmacy_security_audit(user_id,event,occurred_at) VALUES(?,?,?)',[s.id,'prescription_cancelled',ts()])]);}
     catch{return fail('Cancellation not confirmed or prescription not eligible.',409);}
     return json(await clinicalRx(c,id));
   }

@@ -5,7 +5,7 @@ import {hashPassword} from '../server/security/password.js';
 const password='pharmacy-only-local-fixture-2027';
 const hashed=await hashPassword(password);
 const q=s=>"'"+s.replaceAll("'","''")+"'";
-const migration=['0001_secure_installation','0002_clinical','0003_inventory','0004_payments','0005_query_indexes'].map(n=>readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8')).join('\n');
+const migration=['0001_secure_installation','0002_clinical','0003_inventory','0004_payments','0005_query_indexes','0006_dha_audit'].map(n=>readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8')).join('\n');
 console.log(schemaStatements.join(';\n')+';\n'+migration);
 console.log(`INSERT INTO pharmacy_installation(singleton,installation_id,schema_version,enabled) VALUES(1,'pharmacy-isolated-local',1,1);
 INSERT INTO users(id,username,password,full_name,role,is_active) VALUES(1,'fixture-cashier',${q(hashed)},'Synthetic Cashier','cashier',1),(2,'fixture-admin',${q(hashed)},'Synthetic Owner','admin',1),(3,'fixture-pharmacist',${q(hashed)},'Synthetic Pharmacist','pharmacist',1);

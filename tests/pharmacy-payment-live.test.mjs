@@ -18,7 +18,7 @@ const fakePayer='fixture-only@example.invalid';
 async function fixture(id='pharmacy-isolated-retail'){
   const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON');
   for(const s of schemaStatements)sql.exec(s);
-  for(const m of ['0001_secure_installation.sql','0002_clinical.sql','0003_inventory.sql','0004_payments.sql','0005_query_indexes.sql'])sql.exec(readFileSync(new URL('../migrations/'+m,import.meta.url),'utf8'));
+  for(const m of ['0001_secure_installation.sql','0002_clinical.sql','0003_inventory.sql','0004_payments.sql','0005_query_indexes.sql','0006_dha_audit.sql'])sql.exec(readFileSync(new URL('../migrations/'+m,import.meta.url),'utf8'));
   sql.prepare('INSERT INTO pharmacy_installation(singleton,installation_id,schema_version,enabled) VALUES(1,?,1,1)').run(id);
   for(const [n,user,role] of [[1,'cashier-test','cashier'],[2,'owner-test','admin'],[3,'cashier-other','cashier']]){
     sql.prepare('INSERT INTO users(id,username,password,full_name,role,is_active) VALUES(?,?,?,?,?,1)').run(n,user,pHash,'Fictional '+role,role);
@@ -31,7 +31,7 @@ async function fixture(id='pharmacy-isolated-retail'){
     INSERT INTO batches(id,medicine_id,batch_number,quantity,initial_quantity,purchase_price,selling_price,expiry_date,branch_id,status)
       VALUES(1,1,'TEST-A',5,5,20,70,'2099-01-01',1,'active'),(2,2,'TEST-RX',5,5,2,10,'2099-01-01',1,'active');
   `);
-  const env={DB:adapter(sql),PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_INSTALLATION_ID:id,PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false',
+  const env={DB:adapter(sql),PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_DHA_MODE:'required-v1',PHARMACY_AUDIT_KEY:randomBytes(32).toString('hex'),PHARMACY_INSTALLATION_ID:id,PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false',
     PHARMACY_RETAIL_ENABLED:'true',PHARMACY_RETAIL_PAYSTACK_SECRET:fakeKey,PHARMACY_RETAIL_WEBHOOK_SECRET:fakeWebhook,PHARMACY_RETAIL_MERCHANT_ID:'98765',PHARMACY_RETAIL_ORIGIN:'https://pharmacy.example.invalid'};
   sql.prepare('INSERT INTO pharmacy_retail_account(installation_id,merchant_id,key_binding,enabled) VALUES(?,?,?,1)').run(id,env.PHARMACY_RETAIL_MERCHANT_ID,await retailKeyBinding(config(env),env.PHARMACY_RETAIL_MERCHANT_ID,fakeKey,fakeWebhook));
   function req(path,{method='GET',body,token,headers={},environment=env}={}){
@@ -143,4 +143,26 @@ test('card checkout completes only through the authenticated manual verify route
     r=await f.req('/retail/verify/'+v.reference,{method:'POST',body:{},token});assert.equal((await r.json()).receipt.invoice_number,done.receipt.invoice_number);
     assert.equal(f.n('sales'),1);assert.equal(f.n('payments'),1);assert.equal(f.stock(),4);
   }finally{f.close()}
+});
+
+test('DHA journal failure rolls back retail reservation before provider and verified settlement before receipt',async t=>{
+ const p=fakeProvider(t),f=await fixture();
+ try{
+  const token=await f.login('cashier-test');
+  f.sql.exec("CREATE TRIGGER fixture_block_retail_audit BEFORE INSERT ON pharmacy_dha_audit_events WHEN NEW.phase='mutation' AND NEW.action='retail.reserve' BEGIN SELECT RAISE(ABORT,'fixture audit failure'); END");
+  const first=await f.req('/retail/initialize',{method:'POST',token,body:request()});
+  assert.ok([409,503].includes(first.status));assert.equal(p.calls.length,0);assert.equal(f.stock(),5);assert.equal(f.n('pharmacy_retail_intents'),0);
+  f.sql.exec('DROP TRIGGER fixture_block_retail_audit');
+  const ready=await f.req('/retail/initialize',{method:'POST',token,body:request()});assert.equal(ready.status,201);const pending=await ready.json();assert.equal(pending.status,'pending');
+  assert.equal(p.calls.filter(c=>c==='initialize').length,1);assert.equal(f.stock(),4);assert.equal(f.n('sales'),0);
+  p.status='success';
+  f.sql.exec("CREATE TRIGGER fixture_block_retail_audit BEFORE INSERT ON pharmacy_dha_audit_events WHEN NEW.phase='mutation' AND NEW.action='retail.settle' BEGIN SELECT RAISE(ABORT,'fixture audit failure'); END");
+  assert.equal((await f.req('/retail/webhook',event(pending.reference))).status,503);
+  assert.equal(f.n('pharmacy_retail_settlements'),0);assert.equal(f.n('sales'),0);assert.equal(f.n('payments'),0);assert.equal(f.stock(),4);
+  f.sql.exec('DROP TRIGGER fixture_block_retail_audit');
+  assert.equal((await f.req('/retail/webhook',event(pending.reference))).status,200);
+  assert.equal(f.n('sales'),1);assert.equal(f.n('payments'),1);
+  const audit=f.sql.prepare("SELECT actor_kind,actor_role,action FROM pharmacy_dha_audit_events WHERE action='retail.settle' AND phase='mutation'").all();
+  assert.deepEqual(audit.map(x=>({...x})),[{actor_kind:'service',actor_role:'payment-signature-verified',action:'retail.settle'}]);
+ }finally{f.close();}
 });

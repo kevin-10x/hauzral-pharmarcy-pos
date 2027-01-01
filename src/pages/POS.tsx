@@ -1256,7 +1256,7 @@ export default function POS() {
                         <div className="font-semibold text-slate-900">{c.name}</div>
                         <div className="text-[11px] text-slate-500">
                           {c.phone}
-                          {isMeaningfulAllergy(c.allergies) && (
+                          {(c.has_allergy_alert ?? isMeaningfulAllergy(c.allergies)) && (
                             <span className="ml-1.5 font-semibold text-red-600">Allergy!</span>
                           )}
                         </div>

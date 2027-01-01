@@ -12,7 +12,7 @@ const hash=await hashPassword(password);
 function fixture(){
   const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON');
   for(const s of schemaStatements)sql.exec(s);
-  for(const n of ['0001_secure_installation','0002_clinical','0003_inventory','0004_payments','0005_query_indexes'])sql.exec(readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8'));
+  for(const n of ['0001_secure_installation','0002_clinical','0003_inventory','0004_payments','0005_query_indexes','0006_dha_audit'])sql.exec(readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8'));
   sql.exec("INSERT INTO pharmacy_installation(singleton,installation_id,schema_version,enabled) VALUES(1,'clinical-test',1,1)");
   for(const [id,user,role] of [[1,'pharm-test','pharmacist'],[2,'owner-test','admin'],[3,'cash-test','cashier'],[4,'other-pharm','pharmacist']]){
     sql.prepare('INSERT INTO users(id,username,password,full_name,role,is_active) VALUES(?,?,?,?,?,1)').run(id,user,hash,'Sample '+role,role);
@@ -29,7 +29,7 @@ function fixture(){
     INSERT INTO prescriptions(id,customer_id,doctor_name,prescription_date,status) VALUES(999,1,'Old fixture','2020-01-01','active');
     INSERT INTO prescription_items(prescription_id,medicine_id,quantity_prescribed,quantity_dispensed) VALUES(999,1,10,0);
   `);
-  const env={DB:adapter(sql),PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_INSTALLATION_ID:'clinical-test',PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false',PHARMACY_CLINICAL_MODE:'pharmacist-verified-v1'};
+  const env={DB:adapter(sql),PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_DHA_MODE:'required-v1',PHARMACY_AUDIT_KEY:randomBytes(32).toString('hex'),PHARMACY_INSTALLATION_ID:'clinical-test',PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false',PHARMACY_CLINICAL_MODE:'pharmacist-verified-v1'};
   const req=(u,{method='GET',body,token,environment=env}={})=>worker.fetch(new Request('https://clinical.test/api'+u,{method,headers:{'Content-Type':'application/json',origin:'https://clinical.test',...(token?{Authorization:'Bearer '+token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})}),environment);
   const login=async username=>{const r=await req('/auth/login',{method:'POST',body:{username,password}});assert.equal(r.status,200);return (await r.json()).token};
   return {sql,env,req,login,close:()=>sql.close()};

@@ -23,13 +23,13 @@ export default {async fetch(req){
 `;
 const mf=new Miniflare(convertV4MiniflareOptions({host:'127.0.0.1',port:0,workers:[
  {name:'pharmacy',modules:true,script:outputFiles[0].text,compatibilityDate:'2025-01-01',compatibilityFlags:['nodejs_compat'],d1Databases:{DB:'00000000-0000-4000-8000-000000000003'},outboundService:'mock-provider',
- bindings:{PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_INSTALLATION_ID:id,PHARMACY_SECURITY_KEY:key,DEMO_MODE:'false',PHARMACY_RETAIL_ENABLED:'true',PHARMACY_RETAIL_PAYSTACK_SECRET:fakeKey,PHARMACY_RETAIL_WEBHOOK_SECRET:hook,PHARMACY_RETAIL_MERCHANT_ID:merchant,PHARMACY_RETAIL_ORIGIN:origin}},
+ bindings:{PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_DHA_MODE:'required-v1',PHARMACY_AUDIT_KEY:randomBytes(32).toString('hex'),PHARMACY_INSTALLATION_ID:id,PHARMACY_SECURITY_KEY:key,DEMO_MODE:'false',PHARMACY_RETAIL_ENABLED:'true',PHARMACY_RETAIL_PAYSTACK_SECRET:fakeKey,PHARMACY_RETAIL_WEBHOOK_SECRET:hook,PHARMACY_RETAIL_MERCHANT_ID:merchant,PHARMACY_RETAIL_ORIGIN:origin}},
  {name:'mock-provider',modules:true,script:mock,compatibilityDate:'2025-01-01',outboundService:'mock-provider'}
 ]}));
 try{
  const db=await mf.getD1Database('DB','pharmacy');
  await db.batch(schemaStatements.map(s=>db.prepare(s)));
- for(const m of ['0001_secure_installation.sql','0002_clinical.sql','0003_inventory.sql','0004_payments.sql','0005_query_indexes.sql']){
+ for(const m of ['0001_secure_installation.sql','0002_clinical.sql','0003_inventory.sql','0004_payments.sql','0005_query_indexes.sql','0006_dha_audit.sql']){
   const migration=readFileSync(new URL('../migrations/'+m,import.meta.url),'utf8');let statements=[],acc='',inTrigger=false;
   for(const line of migration.split('\n')){
    if(!line.trim()||line.trim().startsWith('--'))continue;

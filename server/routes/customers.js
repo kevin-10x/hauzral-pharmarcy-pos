@@ -59,7 +59,7 @@ export async function customerRoutes(request, env, path, db) {
       first(db, `SELECT COUNT(*) as total FROM customers ${where}`, params),
       all(
         db,
-        `SELECT c.*,
+        `SELECT c.id,c.name,c.phone,c.insurance_provider,c.loyalty_points,c.total_purchases,c.allergies,
                 (SELECT COUNT(*) FROM prescriptions p WHERE p.customer_id = c.id) as prescription_count,
                 (SELECT COUNT(*) FROM sales s WHERE s.customer_id = c.id AND s.status = 'completed') as purchase_count
          FROM customers c
@@ -81,9 +81,9 @@ export async function customerRoutes(request, env, path, db) {
     ]);
 
     const total = countRow ? Number(countRow.total) : 0;
-    const enriched = customers.map((c) => ({
+    const enriched = customers.map(({allergies,...c}) => ({
       ...c,
-      has_allergy_alert: isMeaningfulAllergy(c.allergies),
+      has_allergy_alert: isMeaningfulAllergy(allergies),
     }));
 
     return json({
@@ -101,9 +101,9 @@ export async function customerRoutes(request, env, path, db) {
     });
   }
 
-  if (method === 'GET' && segment) {
-    const id = parseInt(segment, 10);
-    if (isNaN(id)) return json({ error: 'Invalid customer ID' }, 400);
+  if (method === 'GET' && segment && parts.length===1 && /^\d+$/.test(segment)) {
+    const id = Number(segment);
+    if (!Number.isSafeInteger(id)||id<1) return json({ error: 'Invalid customer ID' }, 400);
 
     const customer = await first(db, 'SELECT * FROM customers WHERE id = ? AND is_active = 1', [id]);
     if (!customer) return json({ error: 'Customer not found' }, 404);
@@ -120,7 +120,7 @@ export async function customerRoutes(request, env, path, db) {
       ),
       all(
         db,
-        `SELECT p.*,
+        `SELECT p.id,p.customer_id,p.doctor_name,p.hospital,p.prescription_date,p.status,p.created_at,
                 (SELECT COUNT(*) FROM prescription_items pi WHERE pi.prescription_id = p.id) as item_count
          FROM prescriptions p
          WHERE p.customer_id = ?

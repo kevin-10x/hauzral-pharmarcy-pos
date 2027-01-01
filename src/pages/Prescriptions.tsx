@@ -787,7 +787,7 @@ export default function Prescriptions() {
                                 <span className="font-semibold text-slate-900">{c.name}</span>
                                 <span className="ml-2 text-slate-500">{c.phone}</span>
                               </div>
-                              {isMeaningfulAllergy(c.allergies) && (
+                              {(c.has_allergy_alert ?? isMeaningfulAllergy(c.allergies)) && (
                                 <span className="rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-bold text-red-700">Allergy</span>
                               )}
                             </button>

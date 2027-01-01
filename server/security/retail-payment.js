@@ -1,4 +1,5 @@
 import { json } from '../utils/d1.js';
+import { auditedBatch,auditedWrite,auditVerifiedPaymentNotification } from './dha-audit.js';
 import { hmac, row, rows, stmt, write } from './session.js';
 
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -85,23 +86,23 @@ async function reconcile(c,r,i){
   const v=await verified(c,r,i,d);
   if(!v)return false;
   if(i.status==='released'){
-    await write(c.db,"UPDATE pharmacy_retail_intents SET status='late_paid_review',provider_id=? WHERE id=? AND status='released'",[v.pid,i.id]);
+    await auditedWrite(c,'retail.review','retail',i.id,stmt(c.db,"UPDATE pharmacy_retail_intents SET status='late_paid_review',provider_id=? WHERE id=? AND status='released'",[v.pid,i.id]));
     return true;
   }
   try{
-    await c.db.batch([stmt(c.db,'INSERT INTO pharmacy_retail_settlements(intent_id,provider_id,amount_minor,channel,paid_at,verified_at) VALUES(?,?,?,?,?,?)',[i.id,v.pid,i.total_minor,i.channel,v.paid,now()])]);
+    await auditedBatch(c,'retail.settle','retail',i.id,[stmt(c.db,'INSERT INTO pharmacy_retail_settlements(intent_id,provider_id,amount_minor,channel,paid_at,verified_at) VALUES(?,?,?,?,?,?)',[i.id,v.pid,i.total_minor,i.channel,v.paid,now()])]);
     return true;
   }catch{
     const fresh=await byRef(c,i.id);
     if(fresh?.status==='completed'&&fresh.provider_id===v.pid)return true;
     if(fresh?.status==='released'){
-      await write(c.db,"UPDATE pharmacy_retail_intents SET status='late_paid_review',provider_id=? WHERE id=? AND status='released'",[v.pid,i.id]);
+      await auditedWrite(c,'retail.review','retail',i.id,stmt(c.db,"UPDATE pharmacy_retail_intents SET status='late_paid_review',provider_id=? WHERE id=? AND status='released'",[v.pid,i.id]));
       return true;
     }
     // Confirmed provider payment but unsafe/incomplete fulfillment. No new charge or stock release; human review.
     try{
-      await write(c.db,`UPDATE pharmacy_retail_intents SET status='paid_review',provider_id=?,checkout_cipher=NULL
-        WHERE id=? AND status IN ('creating','pending','uncertain','paid_review') AND (provider_id IS NULL OR provider_id=?)`,[v.pid,i.id,v.pid]);
+      await auditedWrite(c,'retail.review','retail',i.id,stmt(c.db,`UPDATE pharmacy_retail_intents SET status='paid_review',provider_id=?,checkout_cipher=NULL
+        WHERE id=? AND status IN ('creating','pending','uncertain','paid_review') AND (provider_id IS NULL OR provider_id=?)`,[v.pid,i.id,v.pid]));
     }catch{}
     return false;
   }
@@ -150,7 +151,7 @@ async function begin(request,c,r,s){
   if(total<=0||total!==expected||total>MAX)return json({error:'Server total differs or is invalid. Refresh before checkout.'},409);
   const id='hp-retail-'+crypto.randomUUID().replaceAll('-',''),invoice='HPR-'+crypto.randomUUID(),proof=await hmac(c.secret,JSON.stringify(['retail-v1',c.id,r.merchant,id,total,channel,eb]));
   try{
-    await c.db.batch([
+    await auditedBatch(c,'retail.reserve','retail',id,[
       stmt(c.db,`INSERT INTO pharmacy_retail_intents(id,installation_id,merchant_id,user_id,request_id,fingerprint,email_binding,proof,branch_id,channel,invoice,subtotal_minor,discount_minor,tax_minor,total_minor,status,created_at)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'creating',?)`,[id,c.id,r.merchant,s.id,b.client_request_id,fp,eb,proof,branch,channel,invoice,subtotal,d,tax,total,now()]),
       ...lines.map(l=>stmt(c.db,`INSERT INTO pharmacy_retail_claims(intent_id,batch_id,medicine_id,branch_id,quantity,unit_price_minor,vat_basis_points,discount_minor,tax_minor) VALUES(?,?,?,?,?,?,?,?,?)`,[id,l.bid,l.mid,branch,l.q,l.price,l.vat,l.discount,l.tax])),
@@ -167,9 +168,9 @@ async function begin(request,c,r,s){
     callback_url:r.origin+'/payment-return',metadata:JSON.stringify({retail_proof:proof,retail_flow:'pharmacy-pos-v1'})});
   const url=out?.reference===id&&hostedUrl(out.authorization_url);
   if(url){
-    await write(c.db,`UPDATE pharmacy_retail_intents SET status='pending',checkout_cipher=? WHERE id=? AND status='creating'`,[await encryptUrl(c,id,url),id]);
+    await auditedWrite(c,'retail.initialized','retail',id,stmt(c.db,`UPDATE pharmacy_retail_intents SET status='pending',checkout_cipher=? WHERE id=? AND status='creating'`,[await encryptUrl(c,id,url),id]));
   }else{
-    await write(c.db,`UPDATE pharmacy_retail_intents SET status='uncertain' WHERE id=? AND status='creating'`,[id]);
+    await auditedWrite(c,'retail.uncertain','retail',id,stmt(c.db,`UPDATE pharmacy_retail_intents SET status='uncertain' WHERE id=? AND status='creating'`,[id]));
   }
   return json(await view(c,await byRef(c,id)),201);
 }
@@ -196,19 +197,19 @@ export async function retailApi(request,c,env,s,path){
       if(b?.confirm_release!==true||!['creating','pending','uncertain'].includes(i.status))return json({error:'Reservation is not eligible for release.'},409);
       const d=await api(r,'/transaction/verify/'+encodeURIComponent(i.id));
       if(!await matchDetails(c,r,i,d)||!['failed','abandoned','reversed'].includes(d.status))return json({error:'Provider did not verify a failed, abandoned, or reversed transaction. Keep stock reserved.'},409);
-      try{await c.db.batch([stmt(c.db,'INSERT INTO pharmacy_retail_releases(intent_id,manager_id,verified_status,released_at) VALUES(?,?,?,?)',[i.id,s.id,d.status,now()])]);}
+      try{await auditedBatch(c,'retail.release','retail',i.id,[stmt(c.db,'INSERT INTO pharmacy_retail_releases(intent_id,manager_id,verified_status,released_at) VALUES(?,?,?,?)',[i.id,s.id,d.status,now()])]);}
       catch{return json({error:'Release failed or state changed. Recheck this reference.'},409);}
       return json({released:true,reference:i.id});
     }
     if(!ownerRef(i,s))return json({error:'Payment reference not found.'},404);
     if(request.method==='POST'&&parts[0]==='ack'){
-      await write(c.db,"UPDATE pharmacy_retail_intents SET acknowledged_at=? WHERE id=? AND status='completed' AND sale_id IS NOT NULL",[now(),i.id]);
+      await auditedWrite(c,'retail.acknowledge','retail',i.id,stmt(c.db,"UPDATE pharmacy_retail_intents SET acknowledged_at=? WHERE id=? AND status='completed' AND sale_id IS NOT NULL",[now(),i.id]));
       return json(await view(c,await byRef(c,i.id)));
     }
     if(request.method==='GET'&&parts[0]==='status')return json(await view(c,i));
     if(request.method==='POST'&&parts[0]==='verify'){
-      const slot=await stmt(c.db,'UPDATE pharmacy_retail_intents SET last_verify_at=? WHERE id=? AND last_verify_at<=? RETURNING id',[now(),i.id,now()-4]).first();
-      if(slot)await reconcile(c,r,i);
+      const slot=await auditedWrite(c,'retail.verify_slot','retail',i.id,stmt(c.db,'UPDATE pharmacy_retail_intents SET last_verify_at=? WHERE id=? AND last_verify_at<=?',[now(),i.id,now()-4]));
+      if(Number(slot?.meta?.changes)>0)await reconcile(c,r,i);
       i=await byRef(c,i.id);
       return json(await view(c,i));
     }
@@ -233,13 +234,14 @@ export async function retailWebhook(request,c,env){
   const r=await retailConfig(c,env);if(!r||new URL(request.url).origin!==r.origin)return unavailable();
   const raw=await request.arrayBuffer();if(raw.byteLength>262144)return json({error:'Request too large.'},413);
   if(!await validWebhook(request,r.webhook,raw))return json({error:'Invalid webhook signature.'},401);
+  auditVerifiedPaymentNotification(c.audit);
   let e;try{e=JSON.parse(new TextDecoder().decode(raw));}catch{return json({error:'Invalid webhook body.'},400);}
   if(e?.event?.startsWith('refund.')||e?.event?.startsWith('charge.dispute.')){
     const ref=e?.data?.transaction_reference??e?.data?.transaction?.reference;
     const eventDomain=e?.data?.domain??e?.data?.transaction?.domain,eventMerchant=e?.data?.integration??e?.data?.transaction?.integration;
     if(REF.test(ref||'')&&(eventDomain==null||eventDomain==='live')&&(eventMerchant==null||String(eventMerchant)===r.merchant)){
       // Flag only; no refunds, stock changes or negative accounting writes are made by webhook.
-      await write(c.db,"UPDATE pharmacy_retail_intents SET status='reconciliation_required' WHERE id=? AND installation_id=? AND merchant_id=? AND status='completed'",[ref,c.id,r.merchant]);
+      await auditedWrite(c,'retail.review','retail',ref,stmt(c.db,"UPDATE pharmacy_retail_intents SET status='reconciliation_required' WHERE id=? AND installation_id=? AND merchant_id=? AND status='completed'",[ref,c.id,r.merchant]));
     }
     return json({received:true});
   }

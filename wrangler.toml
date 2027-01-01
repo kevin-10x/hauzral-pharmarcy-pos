@@ -25,3 +25,7 @@ DEMO_MODE = "false"
 PHARMACY_MODE = "locked"
 PHARMACY_CLINICAL_MODE = "locked"
 PHARMACY_RETAIL_ENABLED = "false"
+
+# DHA conformance gates; do not operate production with audit disabled.
+PHARMACY_DHA_MODE = "required-v1"
+PHARMACY_DHA_SANDBOX_EXERCISES = "false"

@@ -6,12 +6,12 @@ import {readFileSync} from 'node:fs';
 import {schemaStatements} from '../server/database/schema.js';
 import {hashPassword} from '../server/security/password.js';
 const {outputFiles}=await build({entryPoints:['server/worker.js'],bundle:true,external:['node:crypto'],format:'esm',platform:'browser',target:'es2022',write:false});
-const mf=new Miniflare(convertV4MiniflareOptions({host:'127.0.0.1',port:0,modules:true,script:outputFiles[0].text,compatibilityDate:'2025-01-01',compatibilityFlags:['nodejs_compat'],d1Databases:{DB:'00000000-0000-4000-8000-000000000002'},bindings:{PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_INSTALLATION_ID:'test-workerd',PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false'}}));
+const mf=new Miniflare(convertV4MiniflareOptions({host:'127.0.0.1',port:0,modules:true,script:outputFiles[0].text,compatibilityDate:'2025-01-01',compatibilityFlags:['nodejs_compat'],d1Databases:{DB:'00000000-0000-4000-8000-000000000002'},bindings:{PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_DHA_MODE:'required-v1',PHARMACY_AUDIT_KEY:randomBytes(32).toString('hex'),PHARMACY_INSTALLATION_ID:'test-workerd',PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false'}}));
 try{
  const db=await mf.getD1Database('DB');
  await db.batch(schemaStatements.map(s=>db.prepare(s)));
  // Use the same SQL, splitting only complete statements at semicolon + newline, preserving trigger bodies.
- const migration=['0001_secure_installation','0002_clinical','0003_inventory','0004_payments','0005_query_indexes'].map(n=>readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8')).join('\n');
+ const migration=['0001_secure_installation','0002_clinical','0003_inventory','0004_payments','0005_query_indexes','0006_dha_audit'].map(n=>readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8')).join('\n');
  let statements=[],acc='',inTrigger=false;
  for(const line of migration.split('\n')){
    if(!line.trim()||line.trim().startsWith('--'))continue;
@@ -31,7 +31,7 @@ try{
   db.prepare("INSERT INTO batches(id,medicine_id,batch_number,quantity,initial_quantity,purchase_price,selling_price,expiry_date,branch_id,status) VALUES(1,1,'TEST',5,5,20,70,'2099-12-31',1,'active')"),
   db.prepare("INSERT INTO sales(id,user_id,branch_id,total_amount,payment_method,amount_paid,status) VALUES(999,1,1,70,'mpesa',70,'completed')")
  ]);
- const request=async(path,{method='GET',body,token}={})=>mf.dispatchFetch('http://localhost/api'+path,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
+ const request=async(path,{method='GET',body,token}={})=>mf.dispatchFetch('https://localhost/api'+path,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
  assert.equal((await request('/health')).status,200);
  assert.equal((await request('/customers')).status,401);
  let response=await request('/auth/login',{method:'POST',body:{username:'fixture-cashier',password:pw}});assert.equal(response.status,200);const token=(await response.json()).token;
