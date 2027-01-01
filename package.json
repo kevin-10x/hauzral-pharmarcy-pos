@@ -8,7 +8,10 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "stage:pharmacy": "node staging/pharmacy/server.mjs",
+    "stage:seed": "node staging/pharmacy/seed.mjs",
+    "test:pharmacy": "node --experimental-strip-types --test tests/billing.test.mjs tests/pharmacy-stage.test.mjs tests/pharmacy-central-stage.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
