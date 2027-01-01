@@ -1,4 +1,17 @@
-// Cloudflare D1 helper utilities
+// Database & auth helper utilities (compatible with Node.js and Cloudflare Workers)
+
+import { VERIFIED_SESSION } from '../security/identity.js';
+
+export function getJwtSecret(env) {
+  const secret=env?.JWT_SECRET;
+  if(typeof secret!=='string'||secret.length<32) throw new Error('Legacy token signing is unavailable.');
+  return secret;
+}
+
+export function isDemoMode(env) {
+  const flag = env?.DEMO_MODE ?? (typeof process !== 'undefined' ? process.env?.DEMO_MODE : undefined);
+  return String(flag).toLowerCase() === 'true';
+}
 
 export async function first(db, sql, params = []) {
   try {
@@ -6,8 +19,7 @@ export async function first(db, sql, params = []) {
     const row = await bound.first();
     return row || undefined;
   } catch (e) {
-    console.error('D1.first Error:', e.message, 'SQL:', sql);
-    return undefined;
+    throw new Error('Database read failed');
   }
 }
 
@@ -17,8 +29,7 @@ export async function all(db, sql, params = []) {
     const { results } = await bound.all();
     return results || [];
   } catch (e) {
-    console.error('D1.all Error:', e.message, 'SQL:', sql);
-    return [];
+    throw new Error('Database read failed');
   }
 }
 
@@ -28,11 +39,10 @@ export async function run(db, sql, params = []) {
     const result = await bound.run();
     return {
       changes: result.meta?.changes || 0,
-      lastInsertRowid: Number(result.meta?.last_row_id || result.lastInsertRowid) || 0
+      lastInsertRowid: Number(result.meta?.last_row_id || result.lastInsertRowid) || 0,
     };
   } catch (e) {
-    console.error('D1.run Error:', e.message, 'SQL:', sql);
-    throw e;
+    throw new Error('Database write failed');
   }
 }
 
@@ -40,110 +50,68 @@ export async function exec(db, sql) {
   try {
     await db.exec(sql);
   } catch (e) {
-    console.error('D1.exec Error:', e.message);
-    throw e;
+    throw new Error('Database operation failed');
   }
 }
 
-function buildCorsHeaders(request = null, env = null) {
-  const headers = {
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Vary': 'Origin',
-  };
-
-  if (request) {
-    const origin = request.headers.get('origin');
-    if (origin) {
-      try {
-        const reqOrigin = new URL(request.url).origin;
-        const allowedRaw = env?.ALLOWED_ORIGINS || '';
-        const allowedList = allowedRaw
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        if (origin === reqOrigin || allowedList.includes(origin)) {
-          headers['Access-Control-Allow-Origin'] = origin;
-          headers['Access-Control-Allow-Credentials'] = 'true';
-        }
-      } catch {
-        // Ignore malformed origin
-      }
-    }
-  }
-
-  return headers;
-}
-
-export function json(data, status = 200, request = null, env = null) {
+export function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json',
-      ...buildCorsHeaders(request, env),
+      'Cache-Control': 'no-store',
+      ...extraHeaders,
     },
   });
 }
 
-export function cors(request = null, env = null) {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      ...buildCorsHeaders(request, env),
-      'Access-Control-Max-Age': '86400',
-    },
-  });
+export function cors(request) {
+  const headers = {
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Max-Age': '86400',
+  };
+  const origin = request?.headers?.get?.('origin');
+  if (origin && request?.url) {
+    try {
+      const originUrl = new URL(origin);
+      const reqUrl = new URL(request.url);
+      if (originUrl.host === reqUrl.host) {
+        headers['Access-Control-Allow-Origin'] = origin;
+        headers['Vary'] = 'Origin';
+      }
+    } catch {
+      // Ignore malformed Origin
+    }
+  }
+  return new Response(null, { status: 204, headers });
 }
 
 export async function authenticate(request, env) {
-  const authHeader = request.headers.get('authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return null;
-  }
-  const token = authHeader.slice(7).trim();
-  if (!token || token === 'null' || token === 'undefined') {
-    return null;
-  }
-  const secret = env?.JWT_SECRET;
-  if (!secret) {
-    console.error('JWT_SECRET is not configured');
-    return null;
-  }
-  try {
-    const payload = await verifyJwt(token, secret);
-    if (!payload || !payload.id || !payload.role) {
-      return null;
-    }
-    return payload;
-  } catch {
-    return null;
-  }
+  return env?.[VERIFIED_SESSION] ?? null;
 }
 
 function base64UrlDecode(str) {
-  let b64 = str.replace(/-/g, '+').replace(/_/g, '/');
-  while (b64.length % 4 !== 0) {
-    b64 += '=';
-  }
-  return atob(b64);
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(str.length / 4) * 4, '=');
+  return atob(padded);
 }
 
-// Strict HS256 JWT verification using Web Crypto API
+function base64UrlEncode(str) {
+  return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 async function verifyJwt(token, secret) {
   const parts = token.split('.');
-  if (parts.length !== 3) throw new Error('Invalid token format');
+  if (parts.length !== 3) throw new Error('Invalid token');
 
   const header = JSON.parse(base64UrlDecode(parts[0]));
-  if (header?.alg !== 'HS256') throw new Error('Unsupported signing algorithm');
+  if (!header || header.alg !== 'HS256') throw new Error('Unsupported token algorithm');
 
   const payload = JSON.parse(base64UrlDecode(parts[1]));
-
-  // Check expiry
-  if (!payload.exp || payload.exp < Math.floor(Date.now() / 1000)) {
+  if (!Number.isInteger(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000)) {
     throw new Error('Token expired');
   }
 
-  // Verify signature using Web Crypto API
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey(
     'raw',
@@ -154,8 +122,7 @@ async function verifyJwt(token, secret) {
   );
 
   const data = encoder.encode(parts[0] + '.' + parts[1]);
-  const sigBinary = base64UrlDecode(parts[2]);
-  const signature = Uint8Array.from(sigBinary, (c) => c.charCodeAt(0));
+  const signature = Uint8Array.from(base64UrlDecode(parts[2]), (c) => c.charCodeAt(0));
 
   const valid = await crypto.subtle.verify('HMAC', key, signature, data);
   if (!valid) throw new Error('Invalid signature');
@@ -163,18 +130,14 @@ async function verifyJwt(token, secret) {
   return payload;
 }
 
-// HS256 JWT sign
 export async function signJwt(payload, secret, expiresIn = 604800) {
-  if (!secret) {
-    throw new Error('JWT_SECRET is required to sign tokens');
-  }
   const header = { alg: 'HS256', typ: 'JWT' };
   const now = Math.floor(Date.now() / 1000);
   const fullPayload = { ...payload, iat: now, exp: now + expiresIn };
 
   const encoder = new TextEncoder();
-  const headerB64 = btoa(JSON.stringify(header)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const payloadB64 = btoa(JSON.stringify(fullPayload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const headerB64 = base64UrlEncode(JSON.stringify(header));
+  const payloadB64 = base64UrlEncode(JSON.stringify(fullPayload));
 
   const key = await crypto.subtle.importKey(
     'raw',
@@ -185,7 +148,28 @@ export async function signJwt(payload, secret, expiresIn = 604800) {
   );
 
   const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(headerB64 + '.' + payloadB64));
-  const sigB64 = btoa(String.fromCharCode(...new Uint8Array(signature))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const sigB64 = base64UrlEncode(String.fromCharCode(...new Uint8Array(signature)));
 
   return headerB64 + '.' + payloadB64 + '.' + sigB64;
+}
+
+export function isMeaningfulAllergy(allergies) {
+  if (!allergies || typeof allergies !== 'string') return false;
+  const normalized = allergies.trim().toLowerCase().replace(/[.,;]+$/g, '');
+  if (!normalized) return false;
+  const placeholders = new Set([
+    'none',
+    'none known',
+    'no known allergies',
+    'no known drug allergies',
+    'nkda',
+    'n/a',
+    'na',
+    'nil',
+    'no',
+    '-',
+    'unknown',
+    'not known',
+  ]);
+  return !placeholders.has(normalized);
 }

@@ -1,4 +1,3 @@
-import { kenyanMedicines, medicineCategories } from '../data/kenyan-medicines.js';
 
 const TABLES = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -62,6 +61,7 @@ const TABLES = [
     unit TEXT DEFAULT 'tablet',
     default_selling_price REAL NOT NULL,
     purchase_price REAL DEFAULT 0,
+    reorder_level INTEGER DEFAULT 10,
     vat_rate REAL DEFAULT 16,
     prescription_required INTEGER DEFAULT 0,
     controlled_drug INTEGER DEFAULT 0,
@@ -162,6 +162,8 @@ const TABLES = [
     subtotal REAL NOT NULL DEFAULT 0,
     vat_amount REAL DEFAULT 0,
     discount_amount REAL DEFAULT 0,
+    discount_type TEXT,
+    invoice_number TEXT,
     total_amount REAL NOT NULL DEFAULT 0,
     payment_method TEXT DEFAULT 'cash',
     amount_paid REAL DEFAULT 0,
@@ -180,6 +182,8 @@ const TABLES = [
     quantity INTEGER NOT NULL,
     unit_price REAL NOT NULL,
     discount REAL DEFAULT 0,
+    vat_rate REAL DEFAULT 16,
+    vat_amount REAL DEFAULT 0,
     subtotal REAL NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS payments (
@@ -279,56 +283,35 @@ const TABLES = [
     category TEXT DEFAULT 'general',
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
   )`,
+  `CREATE TABLE IF NOT EXISTS cashier_shifts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    branch_id INTEGER,
+    opening_float REAL NOT NULL DEFAULT 0,
+    closing_cash REAL,
+    expected_cash REAL,
+    difference REAL,
+    status TEXT NOT NULL DEFAULT 'open',
+    opened_at DATETIME NOT NULL,
+    closed_at DATETIME,
+    notes TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS price_change_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    medicine_id INTEGER NOT NULL,
+    requested_by INTEGER NOT NULL,
+    reviewed_by INTEGER,
+    old_selling_price REAL,
+    new_selling_price REAL,
+    old_purchase_price REAL,
+    new_purchase_price REAL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    reason TEXT,
+    created_at DATETIME NOT NULL,
+    reviewed_at DATETIME
+  )`,
 ];
 
-const SEED_USERS = [
-  ['admin', 'admin@hauzral.co.ke', '$2a$10$N4uy3FI8YLR9wGSBgy5a8uAsLDQl9UfhJQEPZbCrtXE/ISjQeP2oW', 'System Admin', 'admin', '+254700000000', 1],
-  ['pharmacist', 'pharmacist@hauzral.co.ke', '$2a$10$AoNxuP9TpYEjENASuAQx4ezaYRyGEox7Oz2OLgZ35YaArzemwd80e', 'Chief Pharmacist', 'pharmacist', '+254700000001', 1],
-  ['cashier', 'cashier@hauzral.co.ke', '$2a$10$PZwhUMLSzXl2M1SOf4AM5O8wn4TmYH7dTIuaJiavR0r4KDBcluEWu', 'Cashier', 'cashier', '+254700000002', 1],
-];
-
-export async function initializeDatabase(db) {
-  const tableStmts = TABLES.map(sql => db.prepare(sql));
-  await db.batch(tableStmts);
-
-  const catIdMap = {};
-  const catStmts = medicineCategories.map(cat => {
-    catIdMap[cat.name] = null;
-    return db.prepare(`INSERT OR IGNORE INTO medicine_categories (name, description) VALUES (?, ?)`)
-      .bind(cat.name, cat.description);
-  });
-  await db.batch(catStmts);
-
-  const catRows = await db.prepare(`SELECT id, name FROM medicine_categories`).all();
-  if (catRows.results) {
-    for (const row of catRows.results) {
-      catIdMap[row.name] = row.id;
-    }
-  }
-
-  const userStmts = SEED_USERS.map(u =>
-    db.prepare(`INSERT OR IGNORE INTO users (username, email, password, full_name, role, phone, is_active) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-      .bind(...u)
-  );
-  userStmts.push(
-    db.prepare(`INSERT OR IGNORE INTO branches (name, address, phone, is_active) VALUES (?, ?, ?, ?)`)
-      .bind('Main Branch', 'Kenyatta Avenue, Nairobi', '+254700000000', 1)
-  );
-  await db.batch(userStmts);
-
-  const medStmts = kenyanMedicines.map(med => {
-    const categoryId = catIdMap[med.category] || null;
-    const barcode = med.brand_name.replace(/\s+/g, '').substring(0, 8).toUpperCase() + Math.floor(Math.random() * 9000 + 1000);
-    return db.prepare(
-      `INSERT OR IGNORE INTO medicines (brand_name, generic_name, strength, dosage_form, category_id, manufacturer, unit, default_selling_price, purchase_price, vat_rate, prescription_required, controlled_drug, storage_requirements, alternative_brands, is_active, barcode)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 16, ?, ?, ?, ?, 1, ?)`
-    ).bind(
-      med.brand_name, med.generic_name, med.strength || null, med.dosage_form || null,
-      categoryId, med.manufacturer || null, med.unit || 'tablet',
-      med.default_selling_price || 0, (med.default_selling_price || 0) * 0.7,
-      med.prescription_required ? 1 : 0, med.controlled_drug ? 1 : 0,
-      med.storage_requirements || null, med.alternative_brands || null, barcode
-    );
-  });
-  await db.batch(medStmts);
-}
+// Explicit schema-only installation helper; never invoked in an HTTP request.
+export const schemaStatements=TABLES;
+export async function initializeDatabase(db) { await db.batch(TABLES.map(sql=>db.prepare(sql))); }

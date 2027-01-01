@@ -1,6 +1,6 @@
-import { Routes, Route, Navigate, Outlet } from 'react-router-dom'
+import { Routes, Route, Navigate } from 'react-router-dom'
 import { useAuth } from './context/AuthContext'
-import Login from './pages/Login'
+import Login from './pages/LoginPage'
 import Dashboard from './pages/Dashboard'
 import POS from './pages/POS'
 import Inventory from './pages/Inventory'
@@ -14,15 +14,13 @@ import Settings from './pages/Settings'
 import Notifications from './pages/Notifications'
 import Layout from './components/Layout'
 
-import StationLockScreen from './components/StationLockScreen'
-
 function ProtectedRoute({ children, adminOnly = false }: { children: React.ReactNode; adminOnly?: boolean }) {
-  const { user, isLoading, isLocked } = useAuth()
+  const { user, isLoading } = useAuth()
 
   if (isLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-emerald-600" />
+        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600" />
       </div>
     )
   }
@@ -35,12 +33,7 @@ function ProtectedRoute({ children, adminOnly = false }: { children: React.React
     return <Navigate to="/" replace />
   }
 
-  return (
-    <>
-      {children}
-      {isLocked && <StationLockScreen />}
-    </>
-  )
+  return <>{children}</>
 }
 
 export default function App() {
@@ -71,14 +64,7 @@ export default function App() {
         <Route path="/reports" element={<Reports />} />
         <Route path="/ai-assistant" element={<AIAssistant />} />
         <Route path="/employees" element={<Employees />} />
-        <Route
-          path="/settings"
-          element={
-            <ProtectedRoute adminOnly>
-              <Settings />
-            </ProtectedRoute>
-          }
-        />
+        <Route path="/settings" element={<Settings />} />
         <Route path="/notifications" element={<Notifications />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

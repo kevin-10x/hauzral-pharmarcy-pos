@@ -67,11 +67,10 @@ export default function Employees() {
   const fetchEmployees = async () => {
     setLoading(true)
     try {
-      const res = await get<any>('/employees')
+      const res = await get<User[] | { employees?: User[] }>('/employees')
       setEmployees(Array.isArray(res) ? res : res?.employees || [])
-    } catch {
-      toast.error('Failed to load employees')
-      setEmployees([])
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to load employees')
     } finally {
       setLoading(false)
     }
@@ -79,10 +78,18 @@ export default function Employees() {
 
   const fetchPerformance = async () => {
     try {
-      const res = await get<{ performance: PerformanceData[] }>('/employees/performance')
-      setPerformance(res.performance || [])
-    } catch {
-      toast.error('Failed to load performance data')
+      const res = await get<{ performance: Array<Record<string, any>> }>('/employees/performance')
+      const normalized: PerformanceData[] = (res?.performance || []).map((row) => ({
+        employee_id: Number(row.employee_id ?? row.id ?? 0),
+        full_name: String(row.full_name || 'Staff'),
+        role: String(row.role || 'cashier'),
+        total_sales: Number(row.total_sales ?? row.sales_count ?? 0),
+        total_revenue: Number(row.total_revenue ?? 0),
+        average_sale: Number(row.average_sale ?? row.avg_sale_value ?? 0),
+      }))
+      setPerformance(normalized)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to load performance data')
     }
   }
 
@@ -90,8 +97,8 @@ export default function Employees() {
     try {
       const res = await get<{ logs: AuditLog[] }>('/employees/activity-log')
       setAuditLogs(res.logs || [])
-    } catch {
-      toast.error('Failed to load activity logs')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to load activity logs')
     }
   }
 

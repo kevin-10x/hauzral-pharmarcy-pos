@@ -1,6 +1,11 @@
 import { first, all, run, json, authenticate } from '../utils/d1.js';
 
 export async function supplierRoutes(request, env, path, db) {
+  const authUser = await authenticate(request, env);
+  if (!authUser) {
+    return json({ error: 'Unauthorized' }, 401);
+  }
+
   const parts = path.split('/').filter(Boolean);
   const method = request.method;
   const segment = parts[0] || '';
@@ -108,20 +113,19 @@ export async function supplierRoutes(request, env, path, db) {
     return json(payments);
   }
 
-  if (method === 'POST' && segment === 'payments') {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-
+  if (method === 'POST' && (segment === 'payments' || (parts[1] === 'payment' && !isNaN(parseInt(segment))))) {
     const body = await request.json().catch(() => ({}));
-    const { supplier_id, amount, method: payMethod, reference, notes } = body;
+    const supplierId = parts[1] === 'payment' ? parseInt(segment) : parseInt(body.supplier_id);
+    const amount = Number(body.amount);
+    const payMethod = body.method || body.payment_method || 'cash';
+    const reference = body.reference || body.reference_number || null;
+    const notes = body.notes || null;
 
-    if (!supplier_id || !amount) {
-      return json({ error: 'supplier_id and amount are required' }, 400);
+    if (!supplierId || isNaN(supplierId) || !Number.isFinite(amount) || amount <= 0) {
+      return json({ error: 'Valid supplier_id and positive amount are required' }, 400);
     }
 
-    const supplier = await first(db, 'SELECT id FROM suppliers WHERE id = ? AND is_active = 1', [supplier_id]);
+    const supplier = await first(db, 'SELECT id FROM suppliers WHERE id = ? AND is_active = 1', [supplierId]);
     if (!supplier) {
       return json({ error: 'Supplier not found' }, 404);
     }
@@ -131,17 +135,21 @@ export async function supplierRoutes(request, env, path, db) {
       db,
       `INSERT INTO payments (supplier_id, amount, method, reference, status, notes, created_at)
        VALUES (?, ?, ?, ?, 'completed', ?, ?)`,
-      [supplier_id, amount, payMethod || 'cash', reference || null, notes || null, now]
+      [supplierId, amount, payMethod, reference, notes, now]
     );
 
     await run(
       db,
       'UPDATE suppliers SET outstanding_balance = MAX(0, outstanding_balance - ?) WHERE id = ?',
-      [amount, supplier_id]
+      [amount, supplierId]
     );
 
     const payment = await first(db, 'SELECT * FROM payments WHERE id = ?', [info.lastInsertRowid]);
-    return json(payment, 201);
+    return json({
+      ...payment,
+      payment_method: payment?.method,
+      reference_number: payment?.reference,
+    }, 201);
   }
 
   if (method === 'GET' && !segment) {
@@ -170,11 +178,16 @@ export async function supplierRoutes(request, env, path, db) {
       return json({ error: 'Supplier not found' }, 404);
     }
 
-    const recentPayments = await all(
+    const rawPayments = await all(
       db,
       'SELECT * FROM payments WHERE supplier_id = ? ORDER BY created_at DESC LIMIT 10',
       [id]
     );
+    const recentPayments = rawPayments.map(p => ({
+      ...p,
+      payment_method: p.method,
+      reference_number: p.reference,
+    }));
 
     const recentPurchases = await all(
       db,
@@ -182,7 +195,12 @@ export async function supplierRoutes(request, env, path, db) {
       [id]
     );
 
-    return json({ ...supplier, recent_payments: recentPayments, recent_purchases: recentPurchases });
+    return json({
+      ...supplier,
+      recent_payments: recentPayments,
+      payment_history: recentPayments,
+      recent_purchases: recentPurchases,
+    });
   }
 
   if (method === 'POST' && !segment) {

@@ -1,13 +1,27 @@
-import { first, all, run, json, authenticate } from '../utils/d1.js';
+import { first, all, run, json, authenticate, isMeaningfulAllergy } from '../utils/d1.js';
 
-function cleanStr(val) {
-  if (val === undefined) return undefined;
-  if (val === null) return null;
-  const trimmed = String(val).trim();
-  return trimmed === '' ? null : trimmed;
-}
+const SORT_MAP = {
+  name: 'name',
+  total_purchases: 'total_purchases',
+  loyalty_points: 'loyalty_points',
+  created_at: 'created_at',
+};
+
+const ALLERGY_PLACEHOLDER_SQL = `
+  allergies IS NOT NULL
+  AND TRIM(allergies) != ''
+  AND LOWER(TRIM(RTRIM(allergies, '.,;'))) NOT IN (
+    'none', 'none known', 'no known allergies', 'no known drug allergies',
+    'nkda', 'n/a', 'na', 'nil', 'no', '-', 'unknown', 'not known'
+  )
+`;
 
 export async function customerRoutes(request, env, path, db) {
+  const authUser = await authenticate(request, env);
+  if (!authUser) {
+    return json({ error: 'Unauthorized' }, 401);
+  }
+
   const parts = path.split('/').filter(Boolean);
   const method = request.method;
   const segment = parts[0] || '';
@@ -17,159 +31,136 @@ export async function customerRoutes(request, env, path, db) {
   if (method === 'GET' && !segment) {
     const search = (searchParams.get('search') || '').trim();
     const filter = (searchParams.get('filter') || 'all').toLowerCase();
-    const sort = (searchParams.get('sort') || 'name').toLowerCase();
-    const page = Math.max(1, parseInt(searchParams.get('page')) || 1);
-    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit')) || 50));
+    const sortByKey = searchParams.get('sort_by') || 'name';
+    const sortColumn = SORT_MAP[sortByKey] || 'name';
+    const sortDir = (searchParams.get('sort_dir') || 'asc').toLowerCase() === 'desc' ? 'DESC' : 'ASC';
+    const page = Math.max(1, parseInt(searchParams.get('page'), 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit'), 10) || 25));
     const offset = (page - 1) * limit;
 
     let where = 'WHERE is_active = 1';
     const params = [];
 
     if (search) {
-      where += ' AND (name LIKE ? OR phone LIKE ? OR email LIKE ? OR insurance_provider LIKE ? OR allergies LIKE ?)';
+      where += ' AND (name LIKE ? OR phone LIKE ? OR email LIKE ? OR insurance_provider LIKE ?)';
       const term = `%${search}%`;
-      params.push(term, term, term, term, term);
+      params.push(term, term, term, term);
     }
-
-    const hasAllergySql =
-      "allergies IS NOT NULL AND LOWER(TRIM(allergies)) NOT IN ('', 'none', 'none known', 'nil', 'n/a', 'na', 'no known allergies', 'nkda')";
 
     if (filter === 'insured') {
       where += " AND insurance_provider IS NOT NULL AND TRIM(insurance_provider) != ''";
     } else if (filter === 'allergies') {
-      where += ` AND ${hasAllergySql}`;
+      where += ` AND (${ALLERGY_PLACEHOLDER_SQL})`;
     } else if (filter === 'loyalty') {
       where += ' AND COALESCE(loyalty_points, 0) > 0';
     }
 
-    const orderMap = {
-      name: 'name ASC',
-      purchases: 'COALESCE(total_purchases, 0) DESC, name ASC',
-      loyalty: 'COALESCE(loyalty_points, 0) DESC, name ASC',
-      recent: 'created_at DESC, id DESC',
-    };
-    const orderBy = orderMap[sort] || 'name ASC';
+    const [countRow, customers, summaryRow] = await Promise.all([
+      first(db, `SELECT COUNT(*) as total FROM customers ${where}`, params),
+      all(
+        db,
+        `SELECT c.*,
+                (SELECT COUNT(*) FROM prescriptions p WHERE p.customer_id = c.id) as prescription_count,
+                (SELECT COUNT(*) FROM sales s WHERE s.customer_id = c.id AND s.status = 'completed') as purchase_count
+         FROM customers c
+         ${where}
+         ORDER BY c.${sortColumn} ${sortDir}, c.id DESC
+         LIMIT ? OFFSET ?`,
+        [...params, limit, offset]
+      ),
+      first(
+        db,
+        `SELECT
+           COUNT(*) as total_customers,
+           SUM(CASE WHEN insurance_provider IS NOT NULL AND TRIM(insurance_provider) != '' THEN 1 ELSE 0 END) as insured_count,
+           SUM(CASE WHEN ${ALLERGY_PLACEHOLDER_SQL} THEN 1 ELSE 0 END) as allergy_count,
+           COALESCE(SUM(loyalty_points), 0) as total_loyalty_points
+         FROM customers
+         WHERE is_active = 1`
+      ),
+    ]);
 
-    const countRow = await first(db, `SELECT COUNT(*) as total FROM customers ${where}`, params);
-    const total = countRow ? countRow.total : 0;
-
-    const statsRow = await first(
-      db,
-      `SELECT
-        COUNT(*) as total_customers,
-        SUM(CASE WHEN insurance_provider IS NOT NULL AND TRIM(insurance_provider) != '' THEN 1 ELSE 0 END) as insured_count,
-        SUM(CASE WHEN ${hasAllergySql} THEN 1 ELSE 0 END) as allergy_count,
-        SUM(CASE WHEN COALESCE(loyalty_points, 0) > 0 THEN 1 ELSE 0 END) as loyalty_members,
-        COALESCE(SUM(loyalty_points), 0) as total_loyalty_points,
-        COALESCE(SUM(total_purchases), 0) as total_revenue
-       FROM customers
-       WHERE is_active = 1`,
-      []
-    );
-
-    const customers = await all(
-      db,
-      `SELECT * FROM customers ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-      [...params, limit, offset]
-    );
+    const total = countRow ? Number(countRow.total) : 0;
+    const enriched = customers.map((c) => ({
+      ...c,
+      has_allergy_alert: isMeaningfulAllergy(c.allergies),
+    }));
 
     return json({
-      customers,
+      customers: enriched,
       total,
       page,
       limit,
       totalPages: Math.max(1, Math.ceil(total / limit)),
-      stats: {
-        total_customers: Number(statsRow?.total_customers || 0),
-        insured_count: Number(statsRow?.insured_count || 0),
-        allergy_count: Number(statsRow?.allergy_count || 0),
-        loyalty_members: Number(statsRow?.loyalty_members || 0),
-        total_loyalty_points: Number(statsRow?.total_loyalty_points || 0),
-        total_revenue: Number(statsRow?.total_revenue || 0),
+      summary: {
+        total_customers: Number(summaryRow?.total_customers || 0),
+        insured_count: Number(summaryRow?.insured_count || 0),
+        allergy_count: Number(summaryRow?.allergy_count || 0),
+        total_loyalty_points: Number(summaryRow?.total_loyalty_points || 0),
       },
     });
   }
 
   if (method === 'GET' && segment) {
-    const id = parseInt(segment);
-    if (isNaN(id)) {
-      return json({ error: 'Invalid ID' }, 400);
-    }
+    const id = parseInt(segment, 10);
+    if (isNaN(id)) return json({ error: 'Invalid customer ID' }, 400);
 
     const customer = await first(db, 'SELECT * FROM customers WHERE id = ? AND is_active = 1', [id]);
-    if (!customer) {
-      return json({ error: 'Customer not found' }, 404);
-    }
+    if (!customer) return json({ error: 'Customer not found' }, 404);
 
-    const recentSales = await all(
-      db,
-      `SELECT id, total_amount, vat_amount, discount_amount, payment_method, status, created_at
-       FROM sales WHERE customer_id = ?
-       ORDER BY created_at DESC LIMIT 15`,
-      [id]
-    );
-
-    const saleStats = await first(
-      db,
-      `SELECT COUNT(*) as total_orders, MAX(created_at) as last_visit
-       FROM sales WHERE customer_id = ? AND status = 'completed'`,
-      [id]
-    );
-
-    const prescriptions = await all(
-      db,
-      `SELECT p.id, p.doctor_name, p.hospital, p.prescription_date, p.diagnosis, p.status,
-              COUNT(pi.id) as item_count
-       FROM prescriptions p
-       LEFT JOIN prescription_items pi ON pi.prescription_id = p.id
-       WHERE p.customer_id = ?
-       GROUP BY p.id
-       ORDER BY p.created_at DESC
-       LIMIT 15`,
-      [id]
-    );
+    const [recentSales, prescriptions] = await Promise.all([
+      all(
+        db,
+        `SELECT id, invoice_number, total_amount, subtotal, vat_amount, discount_amount, payment_method, status, created_at
+         FROM sales
+         WHERE customer_id = ? AND status = 'completed'
+         ORDER BY created_at DESC
+         LIMIT 25`,
+        [id]
+      ),
+      all(
+        db,
+        `SELECT p.*,
+                (SELECT COUNT(*) FROM prescription_items pi WHERE pi.prescription_id = p.id) as item_count
+         FROM prescriptions p
+         WHERE p.customer_id = ?
+         ORDER BY p.prescription_date DESC, p.created_at DESC
+         LIMIT 25`,
+        [id]
+      ),
+    ]);
 
     return json({
       ...customer,
-      total_orders: Number(saleStats?.total_orders || 0),
-      last_visit: saleStats?.last_visit || null,
+      has_allergy_alert: isMeaningfulAllergy(customer.allergies),
       recent_sales: recentSales,
       prescriptions,
     });
   }
 
   if (method === 'POST' && !segment) {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-
     const body = await request.json().catch(() => ({}));
-    const name = cleanStr(body.name);
-    const phone = cleanStr(body.phone);
-    const email = cleanStr(body.email);
-    const address = cleanStr(body.address);
-    const date_of_birth = cleanStr(body.date_of_birth);
-    const medical_notes = cleanStr(body.medical_notes);
-    const allergies = cleanStr(body.allergies);
-    const insurance_provider = cleanStr(body.insurance_provider);
-    const insurance_number = cleanStr(body.insurance_number);
+    const {
+      name,
+      phone,
+      email,
+      address,
+      date_of_birth,
+      medical_notes,
+      allergies,
+      insurance_provider,
+      insurance_number,
+    } = body;
 
-    if (!name) {
+    if (!name || !String(name).trim()) {
       return json({ error: 'Customer name is required' }, 400);
     }
 
-    if (phone) {
-      const dup = await first(db, 'SELECT id, name, is_active FROM customers WHERE phone = ?', [phone]);
-      if (dup) {
-        return json(
-          {
-            error: dup.is_active
-              ? `A customer with phone ${phone} already exists (${dup.name}).`
-              : `Phone ${phone} belongs to an inactive customer record (${dup.name}).`,
-          },
-          409
-        );
+    const cleanPhone = phone && String(phone).trim() ? String(phone).trim() : null;
+    if (cleanPhone) {
+      const existingPhone = await first(db, 'SELECT id, name FROM customers WHERE phone = ?', [cleanPhone]);
+      if (existingPhone) {
+        return json({ error: `A customer with phone number ${cleanPhone} already exists (${existingPhone.name}).` }, 409);
       }
     }
 
@@ -179,46 +170,48 @@ export async function customerRoutes(request, env, path, db) {
       `INSERT INTO customers (name, phone, email, address, date_of_birth, medical_notes, allergies, loyalty_points, insurance_provider, insurance_number, total_purchases, is_active, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 1, ?)`,
       [
-        name, phone ?? null, email ?? null, address ?? null,
-        date_of_birth ?? null, medical_notes ?? null, allergies ?? null,
-        insurance_provider ?? null, insurance_number ?? null, now,
+        String(name).trim(),
+        cleanPhone,
+        email && String(email).trim() ? String(email).trim() : null,
+        address && String(address).trim() ? String(address).trim() : null,
+        date_of_birth || null,
+        medical_notes && String(medical_notes).trim() ? String(medical_notes).trim() : null,
+        allergies && String(allergies).trim() ? String(allergies).trim() : null,
+        insurance_provider && String(insurance_provider).trim() ? String(insurance_provider).trim() : null,
+        insurance_number && String(insurance_number).trim() ? String(insurance_number).trim() : null,
+        now,
       ]
     );
 
     const customer = await first(db, 'SELECT * FROM customers WHERE id = ?', [info.lastInsertRowid]);
-    return json(customer, 201);
+    return json({ ...customer, has_allergy_alert: isMeaningfulAllergy(customer?.allergies) }, 201);
   }
 
   if (method === 'PUT' && segment) {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-
-    const id = parseInt(segment);
-    if (isNaN(id)) {
-      return json({ error: 'Invalid ID' }, 400);
-    }
+    const id = parseInt(segment, 10);
+    if (isNaN(id)) return json({ error: 'Invalid customer ID' }, 400);
 
     const existing = await first(db, 'SELECT * FROM customers WHERE id = ?', [id]);
-    if (!existing) {
-      return json({ error: 'Customer not found' }, 404);
-    }
+    if (!existing) return json({ error: 'Customer not found' }, 404);
 
     const body = await request.json().catch(() => ({}));
-    const nextName = body.name !== undefined ? cleanStr(body.name) : existing.name;
-    const nextPhone = body.phone !== undefined ? cleanStr(body.phone) : existing.phone;
+    const has = (k) => Object.prototype.hasOwnProperty.call(body, k);
 
-    if (!nextName) {
-      return json({ error: 'Customer name cannot be empty' }, 400);
-    }
+    const nextName = has('name') ? String(body.name || '').trim() : existing.name;
+    if (!nextName) return json({ error: 'Customer name is required' }, 400);
+
+    const nextPhone = has('phone')
+      ? (body.phone && String(body.phone).trim() ? String(body.phone).trim() : null)
+      : existing.phone;
 
     if (nextPhone && nextPhone !== existing.phone) {
       const dup = await first(db, 'SELECT id, name FROM customers WHERE phone = ? AND id != ?', [nextPhone, id]);
       if (dup) {
-        return json({ error: `Another customer (${dup.name}) already uses phone ${nextPhone}.` }, 409);
+        return json({ error: `Phone number ${nextPhone} is already used by ${dup.name}.` }, 409);
       }
     }
+
+    const opt = (key, fallback) => (has(key) ? (body[key] && String(body[key]).trim() ? String(body[key]).trim() : null) : fallback);
 
     await run(
       db,
@@ -237,37 +230,28 @@ export async function customerRoutes(request, env, path, db) {
       [
         nextName,
         nextPhone,
-        body.email !== undefined ? cleanStr(body.email) : existing.email,
-        body.address !== undefined ? cleanStr(body.address) : existing.address,
-        body.date_of_birth !== undefined ? cleanStr(body.date_of_birth) : existing.date_of_birth,
-        body.medical_notes !== undefined ? cleanStr(body.medical_notes) : existing.medical_notes,
-        body.allergies !== undefined ? cleanStr(body.allergies) : existing.allergies,
-        body.insurance_provider !== undefined ? cleanStr(body.insurance_provider) : existing.insurance_provider,
-        body.insurance_number !== undefined ? cleanStr(body.insurance_number) : existing.insurance_number,
-        body.is_active !== undefined ? (body.is_active ? 1 : 0) : existing.is_active,
+        opt('email', existing.email),
+        opt('address', existing.address),
+        has('date_of_birth') ? (body.date_of_birth || null) : existing.date_of_birth,
+        opt('medical_notes', existing.medical_notes),
+        opt('allergies', existing.allergies),
+        opt('insurance_provider', existing.insurance_provider),
+        opt('insurance_number', existing.insurance_number),
+        has('is_active') ? (body.is_active ? 1 : 0) : existing.is_active,
         id,
       ]
     );
 
     const customer = await first(db, 'SELECT * FROM customers WHERE id = ?', [id]);
-    return json(customer);
+    return json({ ...customer, has_allergy_alert: isMeaningfulAllergy(customer?.allergies) });
   }
 
   if (method === 'DELETE' && segment) {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-
-    const id = parseInt(segment);
-    if (isNaN(id)) {
-      return json({ error: 'Invalid ID' }, 400);
-    }
+    const id = parseInt(segment, 10);
+    if (isNaN(id)) return json({ error: 'Invalid customer ID' }, 400);
 
     const existing = await first(db, 'SELECT id FROM customers WHERE id = ?', [id]);
-    if (!existing) {
-      return json({ error: 'Customer not found' }, 404);
-    }
+    if (!existing) return json({ error: 'Customer not found' }, 404);
 
     await run(db, 'UPDATE customers SET is_active = 0 WHERE id = ?', [id]);
     return json({ message: 'Customer deactivated' });
@@ -275,4 +259,3 @@ export async function customerRoutes(request, env, path, db) {
 
   return json({ error: 'Not found' }, 404);
 }
-

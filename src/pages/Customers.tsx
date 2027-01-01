@@ -1,5 +1,5 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
-import { Link } from 'react-router-dom'
+import { useState, useEffect, useCallback } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Search,
@@ -9,49 +9,46 @@ import {
   Edit,
   Trash2,
   User,
+  Phone,
   Mail,
   MapPin,
   Calendar,
   FileText,
   AlertTriangle,
   Shield,
+  Star,
   ShoppingCart,
   ChevronLeft,
   ChevronRight,
   Loader2,
   Download,
-  Phone,
-  ClipboardList,
-  ArrowUpRight,
+  Users,
+  ArrowUpDown,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { get, post, put, del } from '../utils/api'
-import type { Customer, Sale } from '../types'
+import { isMeaningfulAllergy, escapeCsvCell, formatKSh } from '../utils/clinical'
+import type { Customer, Sale, Prescription } from '../types'
 
-interface CustomerPrescriptionSummary {
-  id: number
-  doctor_name: string
-  hospital?: string | null
-  prescription_date: string
-  diagnosis?: string | null
-  status: string
-  item_count: number
-}
-
-interface CustomerWithDetails extends Customer {
-  total_orders?: number
-  last_visit?: string | null
-  recent_sales?: Sale[]
-  prescriptions?: CustomerPrescriptionSummary[]
-}
-
-interface CustomerStats {
+interface CustomerSummary {
   total_customers: number
   insured_count: number
   allergy_count: number
-  loyalty_members: number
   total_loyalty_points: number
-  total_revenue: number
+}
+
+interface CustomersResponse {
+  customers: Customer[]
+  total: number
+  page: number
+  limit: number
+  totalPages: number
+  summary?: CustomerSummary
+}
+
+interface CustomerDetail extends Customer {
+  recent_sales?: Sale[]
+  prescriptions?: Array<Prescription & { item_count?: number }>
 }
 
 interface CustomerFormData {
@@ -66,10 +63,6 @@ interface CustomerFormData {
   insurance_number: string
 }
 
-type FilterKey = 'all' | 'insured' | 'allergies' | 'loyalty'
-type SortKey = 'name' | 'purchases' | 'loyalty' | 'recent'
-type ProfileTab = 'sales' | 'prescriptions'
-
 const emptyForm: CustomerFormData = {
   name: '',
   phone: '',
@@ -82,144 +75,92 @@ const emptyForm: CustomerFormData = {
   insurance_number: '',
 }
 
-const defaultStats: CustomerStats = {
-  total_customers: 0,
-  insured_count: 0,
-  allergy_count: 0,
-  loyalty_members: 0,
-  total_loyalty_points: 0,
-  total_revenue: 0,
-}
+type FilterKey = 'all' | 'insured' | 'allergies' | 'loyalty'
+type SortKey = 'name' | 'total_purchases' | 'loyalty_points' | 'created_at'
 
-const PAGE_SIZE = 20
-
-function formatKSh(amount: number): string {
-  const num = Number(amount) || 0
-  return `KSh ${num.toLocaleString('en-KE', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`
-}
-
-function formatDate(value?: string | null): string {
-  if (!value) return '—'
-  const d = new Date(value)
-  if (Number.isNaN(d.getTime())) return '—'
-  return d.toLocaleDateString('en-KE', { day: 'numeric', month: 'short', year: 'numeric' })
-}
-
-function hasAllergy(value?: string | null): boolean {
-  if (!value) return false
-  const norm = value.trim().toLowerCase()
-  return !['', 'none', 'none known', 'nil', 'n/a', 'na', 'no known allergies', 'nkda'].includes(norm)
-}
-
-function csvSafe(value: unknown): string {
-  const str = String(value ?? '').replace(/"/g, '""')
-  const needsPrefix = /^[=+\-@\t\r]/.test(str)
-  return `"${needsPrefix ? `'${str}` : str}"`
-}
-
-const backdrop = { hidden: { opacity: 0 }, visible: { opacity: 1 }, exit: { opacity: 0 } }
-const modal = {
-  hidden: { opacity: 0, scale: 0.97, y: 12 },
-  visible: { opacity: 1, scale: 1, y: 0, transition: { duration: 0.18, ease: [0.16, 1, 0.3, 1] as const } },
-  exit: { opacity: 0, scale: 0.97, y: 12, transition: { duration: 0.14 } },
+const backdrop: any = { hidden: { opacity: 0 }, visible: { opacity: 1 }, exit: { opacity: 0 } }
+const modalAnim: any = {
+  hidden: { opacity: 0, scale: 0.96, y: 16 },
+  visible: { opacity: 1, scale: 1, y: 0, transition: { duration: 0.18, ease: 'easeOut' } },
+  exit: { opacity: 0, scale: 0.96, y: 16, transition: { duration: 0.12 } },
 }
 
 export default function Customers() {
+  const navigate = useNavigate()
   const [customers, setCustomers] = useState<Customer[]>([])
-  const [stats, setStats] = useState<CustomerStats>(defaultStats)
+  const [summary, setSummary] = useState<CustomerSummary>({
+    total_customers: 0,
+    insured_count: 0,
+    allergy_count: 0,
+    total_loyalty_points: 0,
+  })
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [searchInput, setSearchInput] = useState('')
-  const [searchQuery, setSearchQuery] = useState('')
+  const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [filter, setFilter] = useState<FilterKey>('all')
-  const [sort, setSort] = useState<SortKey>('name')
+  const [sortBy, setSortBy] = useState<SortKey>('name')
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [page, setPage] = useState(1)
-  const [total, setTotal] = useState(0)
   const [totalPages, setTotalPages] = useState(1)
+  const [total, setTotal] = useState(0)
+  const limit = 20
 
   const [showFormModal, setShowFormModal] = useState(false)
   const [showProfileModal, setShowProfileModal] = useState(false)
-  const [profileLoading, setProfileLoading] = useState(false)
-  const [profileTab, setProfileTab] = useState<ProfileTab>('sales')
+  const [profileTab, setProfileTab] = useState<'purchases' | 'prescriptions'>('purchases')
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
-  const [selectedCustomer, setSelectedCustomer] = useState<CustomerWithDetails | null>(null)
+  const [selectedCustomer, setSelectedCustomer] = useState<CustomerDetail | null>(null)
   const [formData, setFormData] = useState<CustomerFormData>(emptyForm)
-  const [formError, setFormError] = useState<string | null>(null)
+  const [formError, setFormError] = useState('')
   const [editingId, setEditingId] = useState<number | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [exporting, setExporting] = useState(false)
 
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(search.trim())
+      setPage(1)
+    }, 250)
+    return () => clearTimeout(t)
+  }, [search])
 
   const fetchCustomers = useCallback(async () => {
     try {
       setLoading(true)
-      setError(null)
       const params = new URLSearchParams({
         page: String(page),
-        limit: String(PAGE_SIZE),
+        limit: String(limit),
         filter,
-        sort,
+        sort_by: sortBy,
+        sort_dir: sortDir,
       })
-      if (searchQuery.trim()) {
-        params.set('search', searchQuery.trim())
+      if (debouncedSearch) params.set('search', debouncedSearch)
+      const res = await get<CustomersResponse | Customer[]>(`/customers?${params.toString()}`)
+      if (Array.isArray(res)) {
+        setCustomers(res)
+        setTotal(res.length)
+        setTotalPages(1)
+      } else {
+        setCustomers(res.customers || [])
+        setTotal(res.total || 0)
+        setTotalPages(res.totalPages || 1)
+        if (res.summary) setSummary(res.summary)
       }
-      const res = await get<any>(`/customers?${params.toString()}`)
-      const list: Customer[] = Array.isArray(res) ? res : res?.customers || []
-      setCustomers(list)
-      setTotal(Number(res?.total ?? list.length))
-      setTotalPages(Math.max(1, Number(res?.totalPages ?? 1)))
-      if (res?.stats) {
-        setStats({
-          total_customers: Number(res.stats.total_customers || 0),
-          insured_count: Number(res.stats.insured_count || 0),
-          allergy_count: Number(res.stats.allergy_count || 0),
-          loyalty_members: Number(res.stats.loyalty_members || 0),
-          total_loyalty_points: Number(res.stats.total_loyalty_points || 0),
-          total_revenue: Number(res.stats.total_revenue || 0),
-        })
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to load customers'
-      setError(msg)
-      toast.error(msg)
-      setCustomers([])
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to load customers')
     } finally {
       setLoading(false)
     }
-  }, [page, filter, sort, searchQuery])
+  }, [page, filter, sortBy, sortDir, debouncedSearch])
 
   useEffect(() => {
     fetchCustomers()
   }, [fetchCustomers])
 
-  useEffect(() => {
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current)
-    }
-  }, [])
-
-  const handleSearchChange = (value: string) => {
-    setSearchInput(value)
-    if (debounceRef.current) clearTimeout(debounceRef.current)
-    debounceRef.current = setTimeout(() => {
-      setPage(1)
-      setSearchQuery(value)
-    }, 250)
-  }
-
-  const clearFilters = () => {
-    setSearchInput('')
-    setSearchQuery('')
-    setFilter('all')
-    setSort('name')
-    setPage(1)
-  }
-
   const openAddModal = () => {
     setFormData(emptyForm)
-    setFormError(null)
+    setFormError('')
     setEditingId(null)
     setShowFormModal(true)
   }
@@ -236,64 +177,49 @@ export default function Customers() {
       insurance_provider: customer.insurance_provider || '',
       insurance_number: customer.insurance_number || '',
     })
-    setFormError(null)
+    setFormError('')
     setEditingId(customer.id)
     setShowFormModal(true)
   }
 
   const openProfile = async (customer: Customer) => {
-    setSelectedCustomer({ ...customer, recent_sales: [], prescriptions: [] })
-    setProfileTab('sales')
-    setShowProfileModal(true)
-    setProfileLoading(true)
+    setProfileTab('purchases')
     try {
-      const res = await get<CustomerWithDetails>(`/customers/${customer.id}`)
+      const res = await get<CustomerDetail>(`/customers/${customer.id}`)
       setSelectedCustomer({
         ...res,
-        recent_sales: Array.isArray(res.recent_sales) ? res.recent_sales : [],
-        prescriptions: Array.isArray(res.prescriptions) ? res.prescriptions : [],
+        recent_sales: res.recent_sales || [],
+        prescriptions: res.prescriptions || [],
       })
     } catch {
-      toast.error('Could not load full customer history')
-    } finally {
-      setProfileLoading(false)
+      setSelectedCustomer({ ...customer, recent_sales: [], prescriptions: [] })
     }
+    setShowProfileModal(true)
   }
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    setFormError(null)
-    const trimmedName = formData.name.trim()
-    if (!trimmedName) {
-      setFormError('Customer name is required.')
+    setFormError('')
+    if (!formData.name.trim()) {
+      setFormError('Customer name is required')
       return
     }
-    const payload = {
-      ...formData,
-      name: trimmedName,
-      phone: formData.phone.trim(),
-      email: formData.email.trim(),
-      address: formData.address.trim(),
-      medical_notes: formData.medical_notes.trim(),
-      allergies: formData.allergies.trim(),
-      insurance_provider: formData.insurance_provider.trim(),
-      insurance_number: formData.insurance_number.trim(),
+    if (!formData.phone.trim()) {
+      setFormError('Phone number is required')
+      return
     }
     try {
       setSubmitting(true)
       if (editingId) {
-        const updated = await put<Customer>(`/customers/${editingId}`, payload)
-        toast.success('Customer updated')
-        if (selectedCustomer?.id === editingId) {
-          setSelectedCustomer((prev) => (prev ? { ...prev, ...updated } : prev))
-        }
+        await put(`/customers/${editingId}`, formData)
+        toast.success('Customer updated successfully')
       } else {
-        await post('/customers', payload)
-        toast.success('Customer added')
+        await post('/customers', formData)
+        toast.success('Customer added successfully')
       }
       setShowFormModal(false)
       fetchCustomers()
-    } catch (err: unknown) {
+    } catch (err) {
       const message = err instanceof Error ? err.message : 'Operation failed'
       setFormError(message)
       toast.error(message)
@@ -307,134 +233,136 @@ export default function Customers() {
     try {
       setDeleting(true)
       await del(`/customers/${selectedCustomer.id}`)
-      toast.success('Customer removed')
+      toast.success('Customer deleted successfully')
       setShowDeleteConfirm(false)
       setShowProfileModal(false)
       setSelectedCustomer(null)
       fetchCustomers()
-    } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Failed to remove customer')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to delete customer')
     } finally {
       setDeleting(false)
     }
   }
 
   const handleExportCsv = async () => {
+    setExporting(true)
     try {
-      setExporting(true)
-      const params = new URLSearchParams({ page: '1', limit: '200', filter, sort })
-      if (searchQuery.trim()) params.set('search', searchQuery.trim())
-      const res = await get<any>(`/customers?${params.toString()}`)
-      const list: Customer[] = Array.isArray(res) ? res : res?.customers || []
-      if (list.length === 0) {
-        toast.error('No customers to export')
-        return
-      }
-      const headers = [
-        'Name', 'Phone', 'Email', 'Address', 'Date of Birth',
-        'Insurance Provider', 'Insurance Number', 'Allergies',
-        'Medical Notes', 'Loyalty Points', 'Total Purchases (KSh)',
-      ]
+      const params = new URLSearchParams({
+        page: '1',
+        limit: '200',
+        filter,
+        sort_by: sortBy,
+        sort_dir: sortDir,
+      })
+      if (debouncedSearch) params.set('search', debouncedSearch)
+      const res = await get<CustomersResponse | Customer[]>(`/customers?${params.toString()}`)
+      const list = Array.isArray(res) ? res : res.customers || []
+      const headers = ['ID', 'Name', 'Phone', 'Email', 'Insurance Provider', 'Insurance Number', 'Allergies', 'Loyalty Points', 'Total Purchases (KSh)', 'Prescriptions']
       const rows = list.map((c) => [
-        csvSafe(c.name),
-        csvSafe(c.phone),
-        csvSafe(c.email),
-        csvSafe(c.address),
-        csvSafe(c.date_of_birth),
-        csvSafe(c.insurance_provider),
-        csvSafe(c.insurance_number),
-        csvSafe(c.allergies),
-        csvSafe(c.medical_notes),
-        csvSafe(c.loyalty_points ?? 0),
-        csvSafe(c.total_purchases ?? 0),
-      ].join(','))
-      const csvContent = [headers.join(','), ...rows].join('\n')
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
+        c.id,
+        c.name,
+        c.phone,
+        c.email || '',
+        c.insurance_provider || '',
+        c.insurance_number || '',
+        isMeaningfulAllergy(c.allergies) ? c.allergies : '',
+        c.loyalty_points || 0,
+        c.total_purchases || 0,
+        c.prescription_count || 0,
+      ])
+      const csv = [
+        headers.map(escapeCsvCell).join(','),
+        ...rows.map((r) => r.map(escapeCsvCell).join(',')),
+      ].join('\n')
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
       const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `customers-${new Date().toISOString().split('T')[0]}.csv`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `customers-${filter}-${new Date().toISOString().split('T')[0]}.csv`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
       URL.revokeObjectURL(url)
-      toast.success(`Exported ${list.length} customers`)
-    } catch {
-      toast.error('Failed to export customers')
+      toast.success(`Exported ${list.length} customer record(s)`)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Export failed')
     } finally {
       setExporting(false)
     }
   }
 
-  const filterTabs: { key: FilterKey; label: string; count: number }[] = [
-    { key: 'all', label: 'All', count: stats.total_customers },
-    { key: 'insured', label: 'Insured', count: stats.insured_count },
-    { key: 'allergies', label: 'Allergies', count: stats.allergy_count },
-    { key: 'loyalty', label: 'Loyalty', count: stats.loyalty_members },
+  const filterTabs: { key: FilterKey; label: string; count?: number }[] = [
+    { key: 'all', label: 'All', count: summary.total_customers },
+    { key: 'insured', label: 'Insured', count: summary.insured_count },
+    { key: 'allergies', label: 'Allergies', count: summary.allergy_count },
+    { key: 'loyalty', label: 'Loyalty' },
   ]
 
-  const hasActiveFilters = filter !== 'all' || searchQuery.trim() !== '' || sort !== 'name'
-  const startIdx = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1
-  const endIdx = Math.min(total, page * PAGE_SIZE)
-
   return (
-    <div className="space-y-6 p-4 sm:p-6 max-w-7xl mx-auto">
+    <div className="mx-auto max-w-7xl space-y-5">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">Customers</h1>
-          <p className="text-sm text-slate-500 mt-1">
-            Patient directory, allergies, insurance records, and purchase history
-          </p>
+          <h1 className="text-2xl font-bold text-slate-900">Customers</h1>
+          <p className="mt-0.5 text-sm text-slate-500">Patient profiles, allergies, insurance, and purchase history</p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={handleExportCsv}
-            disabled={exporting || total === 0}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+            disabled={exporting}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 shadow-xs transition hover:bg-slate-50 disabled:opacity-50"
           >
-            {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+            {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
             Export CSV
           </button>
           <button
             type="button"
             onClick={openAddModal}
-            className="inline-flex items-center gap-2 bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="h-4 w-4" />
             Add Customer
           </button>
         </div>
       </div>
 
-      {/* Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
-        <div className="p-4 sm:px-5">
-          <p className="text-xs font-medium text-slate-500">Total Customers</p>
-          <p className="mt-1 text-2xl font-semibold text-slate-900 tabular-nums">{stats.total_customers.toLocaleString()}</p>
+      {/* Summary Metric Cards */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-500">Total Patients</span>
+            <Users className="h-4 w-4 text-emerald-600" />
+          </div>
+          <p className="mt-1.5 text-2xl font-bold text-slate-900">{summary.total_customers.toLocaleString('en-KE')}</p>
         </div>
-        <div className="p-4 sm:px-5">
-          <p className="text-xs font-medium text-slate-500">Insured Patients</p>
-          <p className="mt-1 text-2xl font-semibold text-slate-900 tabular-nums">{stats.insured_count.toLocaleString()}</p>
+        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-500">Insured Patients</span>
+            <Shield className="h-4 w-4 text-teal-600" />
+          </div>
+          <p className="mt-1.5 text-2xl font-bold text-slate-900">{summary.insured_count.toLocaleString('en-KE')}</p>
         </div>
-        <div className="p-4 sm:px-5">
-          <p className="text-xs font-medium text-slate-500">Allergy Alerts</p>
-          <p className={`mt-1 text-2xl font-semibold tabular-nums ${stats.allergy_count > 0 ? 'text-amber-700' : 'text-slate-900'}`}>
-            {stats.allergy_count.toLocaleString()}
-          </p>
+        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-500">Allergy Alerts</span>
+            <AlertTriangle className="h-4 w-4 text-red-500" />
+          </div>
+          <p className="mt-1.5 text-2xl font-bold text-red-600">{summary.allergy_count.toLocaleString('en-KE')}</p>
         </div>
-        <div className="p-4 sm:px-5">
-          <p className="text-xs font-medium text-slate-500">Total Loyalty Points</p>
-          <p className="mt-1 text-2xl font-semibold text-emerald-700 tabular-nums">
-            {stats.total_loyalty_points.toLocaleString()}
-          </p>
+        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-500">Loyalty Points</span>
+            <Star className="h-4 w-4 text-amber-500" />
+          </div>
+          <p className="mt-1.5 text-2xl font-bold text-amber-600">{summary.total_loyalty_points.toLocaleString('en-KE')}</p>
         </div>
       </div>
 
-      {/* Filter & Search Toolbar */}
-      <div className="flex flex-col lg:flex-row lg:items-center gap-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto shrink-0">
+      {/* Filters, Search & Sort */}
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3 shadow-xs lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1">
           {filterTabs.map((tab) => (
             <button
               key={tab.key}
@@ -443,312 +371,250 @@ export default function Customers() {
                 setFilter(tab.key)
                 setPage(1)
               }}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                filter === tab.key
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
+              className={`flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+                filter === tab.key ? 'bg-white text-emerald-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               {tab.label}
-              <span className="ml-1.5 text-slate-400 tabular-nums">{tab.count}</span>
+              {tab.count !== undefined && (
+                <span className={`rounded-full px-1.5 py-0.5 text-[10px] ${filter === tab.key ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'}`}>
+                  {tab.count}
+                </span>
+              )}
             </button>
           ))}
         </div>
 
-        <div className="flex flex-1 flex-col sm:flex-row gap-2">
+        <div className="flex flex-1 flex-col gap-2 sm:flex-row sm:items-center lg:max-w-lg">
           <div className="relative flex-1">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
-              placeholder="Search name, phone, email, insurance, or allergy..."
-              value={searchInput}
-              onChange={(e) => handleSearchChange(e.target.value)}
-              className="w-full pl-9 pr-8 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
+              placeholder="Search name, phone, email, insurance..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
             />
-            {searchInput && (
-              <button
-                type="button"
-                onClick={() => handleSearchChange('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                aria-label="Clear search"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
           </div>
-
-          <select
-            value={sort}
-            onChange={(e) => {
-              setSort(e.target.value as SortKey)
-              setPage(1)
-            }}
-            aria-label="Sort customers"
-            className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-700 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none shrink-0"
-          >
-            <option value="name">Sort: Name (A–Z)</option>
-            <option value="purchases">Sort: Highest Spend</option>
-            <option value="loyalty">Sort: Most Loyalty Points</option>
-            <option value="recent">Sort: Newest First</option>
-          </select>
+          <div className="flex items-center gap-1.5">
+            <select
+              value={sortBy}
+              onChange={(e) => {
+                setSortBy(e.target.value as SortKey)
+                setPage(1)
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 outline-none focus:border-emerald-500"
+            >
+              <option value="name">Sort: Name</option>
+              <option value="total_purchases">Sort: Purchases</option>
+              <option value="loyalty_points">Sort: Loyalty</option>
+              <option value="created_at">Sort: Date Added</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+              title={`Direction: ${sortDir.toUpperCase()}`}
+              className="rounded-lg border border-slate-300 bg-white p-2 text-slate-600 hover:bg-slate-50"
+            >
+              <ArrowUpDown className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Content */}
-      {error && !loading ? (
-        <div className="bg-white border border-red-200 rounded-xl p-8 text-center">
-          <AlertTriangle className="w-8 h-8 text-red-500 mx-auto mb-2" />
-          <p className="text-sm font-medium text-slate-900">Unable to load customers</p>
-          <p className="text-xs text-slate-500 mt-1">{error}</p>
-          <button
-            type="button"
-            onClick={fetchCustomers}
-            className="mt-4 px-4 py-2 text-sm font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors"
-          >
-            Retry
-          </button>
-        </div>
-      ) : loading ? (
-        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-          <div className="divide-y divide-slate-100">
-            {Array.from({ length: 6 }).map((_, idx) => (
-              <div key={idx} className="px-5 py-3.5 flex items-center justify-between gap-4 animate-pulse">
-                <div className="space-y-2 flex-1">
-                  <div className="h-3.5 bg-slate-200 rounded w-40" />
-                  <div className="h-2.5 bg-slate-100 rounded w-56" />
-                </div>
-                <div className="h-3.5 bg-slate-100 rounded w-24 hidden sm:block" />
-                <div className="h-3.5 bg-slate-100 rounded w-20 hidden md:block" />
-                <div className="h-6 bg-slate-100 rounded w-20" />
-              </div>
-            ))}
-          </div>
+      {loading ? (
+        <div className="flex h-64 items-center justify-center">
+          <div className="h-8 w-8 animate-spin rounded-full border-b-2 border-emerald-600" />
         </div>
       ) : customers.length === 0 ? (
-        <div className="bg-white rounded-xl border border-slate-200 text-center py-14 px-6">
-          <User className="w-10 h-10 mx-auto mb-3 text-slate-300" />
-          <p className="text-sm font-medium text-slate-900">
-            {hasActiveFilters ? 'No matching customers' : 'No customers recorded yet'}
-          </p>
-          <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-            {hasActiveFilters
-              ? 'Try adjusting your search keywords or switching the active filter.'
-              : 'Add patient profiles to track allergies, insurance details, loyalty points, and prescriptions.'}
-          </p>
-          <div className="mt-5 flex items-center justify-center gap-2">
-            {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={clearFilters}
-                className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors"
-              >
-                Clear Filters
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={openAddModal}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors"
-            >
-              <Plus className="w-4 h-4" />
-              Add Customer
-            </button>
-          </div>
+        <div className="rounded-xl border border-slate-200 bg-white py-14 text-center text-slate-500">
+          <User className="mx-auto mb-3 h-12 w-12 text-slate-300" />
+          <p className="font-medium text-slate-700">No customers found</p>
+          <p className="mt-1 text-xs">Try adjusting your search or filter, or add a new patient profile.</p>
         </div>
       ) : (
         <>
           {/* Desktop Table */}
-          <div className="hidden md:block bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className="hidden overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs md:block">
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50/70 text-left text-xs font-medium text-slate-500">
-                    <th className="px-5 py-3">Customer</th>
-                    <th className="px-5 py-3">Contact</th>
+                  <tr className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    <th className="px-5 py-3">Patient</th>
+                    <th className="px-5 py-3">Phone</th>
                     <th className="px-5 py-3">Insurance</th>
-                    <th className="px-5 py-3 text-right">Loyalty</th>
-                    <th className="px-5 py-3 text-right">Total Spend</th>
+                    <th className="px-5 py-3 text-center">Loyalty</th>
+                    <th className="px-5 py-3 text-center">Rx</th>
+                    <th className="px-5 py-3 text-right">Purchases</th>
                     <th className="px-5 py-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {customers.map((customer) => (
-                    <tr
-                      key={customer.id}
-                      className="hover:bg-slate-50/80 transition-colors cursor-pointer"
-                      onClick={() => openProfile(customer)}
-                    >
-                      <td className="px-5 py-3">
-                        <div className="font-medium text-slate-900">{customer.name}</div>
-                        <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5">
-                          {hasAllergy(customer.allergies) ? (
-                            <span className="inline-flex items-center gap-1 text-red-700 font-medium">
-                              <AlertTriangle className="w-3 h-3 shrink-0" />
-                              Allergy: {customer.allergies}
-                            </span>
-                          ) : (
-                            <span>No known allergies</span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-5 py-3">
-                        <div className="text-slate-800 tabular-nums">{customer.phone || '—'}</div>
-                        <div className="text-xs text-slate-500 truncate max-w-[200px]">
-                          {customer.email || 'No email'}
-                        </div>
-                      </td>
-                      <td className="px-5 py-3">
-                        {customer.insurance_provider ? (
-                          <div>
-                            <div className="text-slate-800">{customer.insurance_provider}</div>
-                            {customer.insurance_number && (
-                              <div className="text-xs text-slate-500 font-mono tabular-nums">
-                                {customer.insurance_number}
-                              </div>
+                  {customers.map((customer) => {
+                    const allergyFlag = customer.has_allergy_alert ?? isMeaningfulAllergy(customer.allergies)
+                    return (
+                      <tr key={customer.id} className="hover:bg-slate-50/70">
+                        <td className="px-5 py-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-slate-900">{customer.name}</span>
+                            {allergyFlag && (
+                              <span
+                                title={`Allergy: ${customer.allergies}`}
+                                className="inline-flex items-center gap-1 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-700"
+                              >
+                                <AlertTriangle className="h-3 w-3" />
+                                Allergy
+                              </span>
                             )}
                           </div>
-                        ) : (
-                          <span className="text-slate-400 text-xs">Self-pay</span>
-                        )}
-                      </td>
-                      <td className="px-5 py-3 text-right tabular-nums text-slate-700">
-                        {(customer.loyalty_points || 0).toLocaleString()} pts
-                      </td>
-                      <td className="px-5 py-3 text-right font-medium text-slate-900 tabular-nums">
-                        {formatKSh(customer.total_purchases)}
-                      </td>
-                      <td className="px-5 py-3" onClick={(e) => e.stopPropagation()}>
-                        <div className="flex items-center justify-end gap-1">
-                          <Link
-                            to={`/pos?customer=${customer.id}`}
-                            className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 transition-colors"
-                            title="Start POS Sale"
-                          >
-                            <ShoppingCart className="w-4 h-4" />
-                          </Link>
-                          <button
-                            type="button"
-                            onClick={() => openProfile(customer)}
-                            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
-                            title="View Profile"
-                          >
-                            <Eye className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(customer)}
-                            className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 transition-colors"
-                            title="Edit"
-                          >
-                            <Edit className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedCustomer(customer)
-                              setShowDeleteConfirm(true)
-                            }}
-                            className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 transition-colors"
-                            title="Delete"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                          {customer.email && <p className="text-xs text-slate-500">{customer.email}</p>}
+                        </td>
+                        <td className="px-5 py-3 text-slate-700">{customer.phone || '-'}</td>
+                        <td className="px-5 py-3">
+                          {customer.insurance_provider ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-teal-50 px-2 py-0.5 text-xs font-medium text-teal-800">
+                              <Shield className="h-3 w-3" />
+                              {customer.insurance_provider}
+                            </span>
+                          ) : (
+                            <span className="text-xs text-slate-400">Cash / Self-pay</span>
+                          )}
+                        </td>
+                        <td className="px-5 py-3 text-center">
+                          <span className="inline-flex items-center gap-1 font-semibold text-amber-600">
+                            <Star className="h-3.5 w-3.5" />
+                            {customer.loyalty_points || 0}
+                          </span>
+                        </td>
+                        <td className="px-5 py-3 text-center text-xs font-medium text-slate-600">
+                          {customer.prescription_count ?? 0}
+                        </td>
+                        <td className="px-5 py-3 text-right font-semibold text-slate-900">
+                          {formatKSh(customer.total_purchases || 0, 0)}
+                        </td>
+                        <td className="px-5 py-3">
+                          <div className="flex items-center justify-end gap-1">
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/pos?customer_id=${customer.id}`)}
+                              className="rounded-lg p-1.5 text-slate-500 transition hover:bg-emerald-50 hover:text-emerald-700"
+                              title="Start POS Sale"
+                            >
+                              <ShoppingCart className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openProfile(customer)}
+                              className="rounded-lg p-1.5 text-slate-500 transition hover:bg-emerald-50 hover:text-emerald-700"
+                              title="View Profile"
+                            >
+                              <Eye className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(customer)}
+                              className="rounded-lg p-1.5 text-slate-500 transition hover:bg-teal-50 hover:text-teal-700"
+                              title="Edit"
+                            >
+                              <Edit className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedCustomer(customer)
+                                setShowDeleteConfirm(true)
+                              }}
+                              className="rounded-lg p-1.5 text-slate-500 transition hover:bg-red-50 hover:text-red-600"
+                              title="Delete"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
                 </tbody>
               </table>
             </div>
           </div>
 
-          {/* Mobile List */}
-          <div className="md:hidden divide-y divide-slate-200 bg-white rounded-xl border border-slate-200">
-            {customers.map((customer) => (
-              <div key={customer.id} className="p-4 space-y-2.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h3 className="font-semibold text-slate-900">{customer.name}</h3>
-                    <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 mt-0.5 tabular-nums">
-                      <span>{customer.phone || 'No phone'}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{customer.insurance_provider || 'Self-pay'}</span>
+          {/* Mobile Cards */}
+          <div className="space-y-3 md:hidden">
+            {customers.map((customer) => {
+              const allergyFlag = customer.has_allergy_alert ?? isMeaningfulAllergy(customer.allergies)
+              return (
+                <div key={customer.id} className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h3 className="font-semibold text-slate-900">{customer.name}</h3>
+                      <p className="text-xs text-slate-500">{customer.phone}</p>
                     </div>
+                    {allergyFlag && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-700">
+                        <AlertTriangle className="h-3 w-3" /> Allergy
+                      </span>
+                    )}
                   </div>
-                  <div className="text-right shrink-0">
-                    <div className="text-sm font-semibold text-slate-900 tabular-nums">
-                      {formatKSh(customer.total_purchases)}
-                    </div>
-                    <div className="text-xs text-slate-500 tabular-nums">
-                      {customer.loyalty_points || 0} pts
-                    </div>
+                  <div className="flex items-center justify-between text-xs text-slate-600">
+                    <span>{customer.insurance_provider || 'Self-pay'}</span>
+                    <span className="font-semibold text-emerald-700">{formatKSh(customer.total_purchases || 0, 0)}</span>
+                  </div>
+                  <div className="flex items-center gap-2 border-t border-slate-100 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/pos?customer_id=${customer.id}`)}
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-50 py-1.5 text-xs font-semibold text-emerald-700"
+                    >
+                      <ShoppingCart className="h-3.5 w-3.5" /> POS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openProfile(customer)}
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-slate-100 py-1.5 text-xs font-semibold text-slate-700"
+                    >
+                      <Eye className="h-3.5 w-3.5" /> View
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(customer)}
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-slate-100 py-1.5 text-xs font-semibold text-slate-700"
+                    >
+                      <Edit className="h-3.5 w-3.5" /> Edit
+                    </button>
                   </div>
                 </div>
-                {hasAllergy(customer.allergies) && (
-                  <p className="text-xs text-red-700 font-medium flex items-center gap-1">
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                    Allergy: {customer.allergies}
-                  </p>
-                )}
-                <div className="flex items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => openProfile(customer)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 py-2 rounded-lg transition-colors"
-                  >
-                    <Eye className="w-3.5 h-3.5" /> View Profile
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openEditModal(customer)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 py-2 rounded-lg transition-colors"
-                  >
-                    <Edit className="w-3.5 h-3.5" /> Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedCustomer(customer)
-                      setShowDeleteConfirm(true)
-                    }}
-                    className="px-3 inline-flex items-center justify-center text-xs font-medium text-red-600 bg-red-50 hover:bg-red-100 py-2 rounded-lg transition-colors"
-                    aria-label="Delete customer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
 
-          {/* Pagination Footer */}
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs text-slate-500">
-            <span className="tabular-nums">
-              Showing {startIdx}–{endIdx} of {total} customers
+          {/* Pagination */}
+          <div className="flex flex-col items-center justify-between gap-2 text-sm text-slate-500 sm:flex-row">
+            <span>
+              Showing {(page - 1) * limit + 1}–{Math.min(page * limit, total)} of {total} customer{total === 1 ? '' : 's'}
             </span>
-            {totalPages > 1 && (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  disabled={page <= 1}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition-colors"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" /> Previous
-                </button>
-                <span className="px-2 tabular-nums">
-                  Page {page} of {totalPages}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  disabled={page >= totalPages}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition-colors"
-                >
-                  Next <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={page <= 1}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              >
+                <ChevronLeft className="h-4 w-4" /> Prev
+              </button>
+              <span className="text-xs font-semibold text-slate-700">
+                Page {page} / {totalPages}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                disabled={page >= totalPages}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              >
+                Next <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
           </div>
         </>
       )}
@@ -756,146 +622,124 @@ export default function Customers() {
       {/* Add/Edit Modal */}
       <AnimatePresence>
         {showFormModal && (
-          <motion.div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
-            variants={backdrop}
-            initial="hidden"
-            animate="visible"
-            exit="exit"
-          >
-            <div className="absolute inset-0 bg-slate-900/40" onClick={() => !submitting && setShowFormModal(false)} />
-            <motion.div
-              variants={modal}
-              initial="hidden"
-              animate="visible"
-              exit="exit"
-              className="relative bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-lg max-h-[90vh] overflow-y-auto"
-            >
-              <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 sticky top-0 bg-white z-10">
-                <h2 className="text-lg font-semibold text-slate-900">
-                  {editingId ? 'Edit Customer' : 'Add Customer'}
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setShowFormModal(false)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
-                  aria-label="Close"
-                >
-                  <X className="w-5 h-5" />
+          <motion.div className="fixed inset-0 z-50 flex items-center justify-center p-4" variants={backdrop} initial="hidden" animate="visible" exit="exit">
+            <div className="absolute inset-0 bg-slate-950/50 backdrop-blur-xs" onClick={() => !submitting && setShowFormModal(false)} />
+            <motion.div variants={modalAnim} initial="hidden" animate="visible" exit="exit" className="relative max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white shadow-2xl">
+              <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200 bg-white px-6 py-4">
+                <h2 className="text-lg font-bold text-slate-900">{editingId ? 'Edit Customer' : 'Add Customer'}</h2>
+                <button type="button" onClick={() => setShowFormModal(false)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600">
+                  <X className="h-5 w-5" />
                 </button>
               </div>
-              <form onSubmit={handleFormSubmit} className="p-6 space-y-4">
+              <form onSubmit={handleFormSubmit} className="space-y-4 p-6">
                 {formError && (
-                  <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700 flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+                  <div className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
                     <span>{formError}</span>
                   </div>
                 )}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Full Name *</label>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">Full Name *</label>
                     <input
                       type="text"
                       value={formData.name}
                       onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
-                      placeholder="e.g. Jane Wanjiku"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
                       required
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Phone Number</label>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">Phone *</label>
                     <input
                       type="tel"
                       value={formData.phone}
                       onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none tabular-nums"
-                      placeholder="e.g. 0712 345 678"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                      required
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Email</label>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">Email</label>
                     <input
                       type="email"
                       value={formData.email}
                       onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
-                      placeholder="jane@example.com"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Address</label>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">Address</label>
                     <input
                       type="text"
                       value={formData.address}
                       onChange={(e) => setFormData({ ...formData, address: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Date of Birth</label>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">Date of Birth</label>
                     <input
                       type="date"
                       value={formData.date_of_birth}
                       onChange={(e) => setFormData({ ...formData, date_of_birth: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Insurance Provider</label>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">Insurance Provider</label>
                     <input
                       type="text"
                       value={formData.insurance_provider}
                       onChange={(e) => setFormData({ ...formData, insurance_provider: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
-                      placeholder="e.g. SHA, AAR, Jubilee"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                      placeholder="e.g. SHA, Jubilee, AAR"
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Insurance / Member Number</label>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">Insurance Member Number</label>
                     <input
                       type="text"
                       value={formData.insurance_number}
                       onChange={(e) => setFormData({ ...formData, insurance_number: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none font-mono"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Known Drug Allergies</label>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">Drug Allergies</label>
                     <input
                       type="text"
                       value={formData.allergies}
                       onChange={(e) => setFormData({ ...formData, allergies: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
-                      placeholder="e.g. Penicillin, Sulfa drugs, Aspirin"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                      placeholder="e.g. Penicillin, Sulfa (leave blank if none)"
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Medical Notes</label>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">Medical Notes</label>
                     <textarea
                       value={formData.medical_notes}
                       onChange={(e) => setFormData({ ...formData, medical_notes: e.target.value })}
                       rows={3}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none resize-none"
-                      placeholder="Chronic conditions, dispensing preferences, caregiver info..."
+                      className="w-full resize-none rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
                     />
                   </div>
                 </div>
-                <div className="flex items-center justify-end gap-2.5 pt-4 border-t border-slate-200">
+                <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-4">
                   <button
                     type="button"
                     onClick={() => setShowFormModal(false)}
                     disabled={submitting}
-                    className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors disabled:opacity-50"
+                    className="rounded-lg bg-slate-100 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors disabled:opacity-50"
+                    className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                   >
-                    {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                    {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
                     {editingId ? 'Save Changes' : 'Add Customer'}
                   </button>
                 </div>
@@ -905,158 +749,112 @@ export default function Customers() {
         )}
       </AnimatePresence>
 
-      {/* Profile Modal */}
+      {/* Enriched Profile Modal */}
       <AnimatePresence>
         {showProfileModal && selectedCustomer && (
-          <motion.div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
-            variants={backdrop}
-            initial="hidden"
-            animate="visible"
-            exit="exit"
-          >
-            <div className="absolute inset-0 bg-slate-900/40" onClick={() => setShowProfileModal(false)} />
-            <motion.div
-              variants={modal}
-              initial="hidden"
-              animate="visible"
-              exit="exit"
-              className="relative bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-2xl max-h-[90vh] overflow-y-auto"
-            >
-              <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 sticky top-0 bg-white z-10">
-                <div>
-                  <h2 className="text-lg font-semibold text-slate-900">{selectedCustomer.name}</h2>
-                  <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 mt-0.5 tabular-nums">
-                    <span>{selectedCustomer.phone || 'No phone'}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{selectedCustomer.total_orders ?? selectedCustomer.recent_sales?.length ?? 0} completed orders</span>
-                    {selectedCustomer.last_visit && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>Last visit {formatDate(selectedCustomer.last_visit)}</span>
-                      </>
-                    )}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowProfileModal(false)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
-                  aria-label="Close"
-                >
-                  <X className="w-5 h-5" />
+          <motion.div className="fixed inset-0 z-50 flex items-center justify-center p-4" variants={backdrop} initial="hidden" animate="visible" exit="exit">
+            <div className="absolute inset-0 bg-slate-950/50 backdrop-blur-xs" onClick={() => setShowProfileModal(false)} />
+            <motion.div variants={modalAnim} initial="hidden" animate="visible" exit="exit" className="relative max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white shadow-2xl">
+              <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200 bg-white px-6 py-4">
+                <h2 className="text-lg font-bold text-slate-900">Patient Profile</h2>
+                <button type="button" onClick={() => setShowProfileModal(false)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600">
+                  <X className="h-5 w-5" />
                 </button>
               </div>
-
-              <div className="p-6 space-y-5">
-                {/* Quick Actions */}
-                <div className="flex flex-wrap gap-2">
-                  <Link
-                    to={`/pos?customer=${selectedCustomer.id}`}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors"
-                  >
-                    <ShoppingCart className="w-3.5 h-3.5" /> Start POS Sale
-                  </Link>
-                  <Link
-                    to={`/prescriptions?new=1&customer_id=${selectedCustomer.id}`}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-emerald-700 bg-emerald-50 rounded-lg hover:bg-emerald-100 transition-colors"
-                  >
-                    <ClipboardList className="w-3.5 h-3.5" /> New Prescription
-                  </Link>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowProfileModal(false)
-                      openEditModal(selectedCustomer)
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors"
-                  >
-                    <Edit className="w-3.5 h-3.5" /> Edit Details
-                  </button>
+              <div className="space-y-5 p-6">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex items-center gap-4">
+                    <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-100 text-xl font-bold text-emerald-700">
+                      {selectedCustomer.name.charAt(0).toUpperCase()}
+                    </div>
+                    <div>
+                      <h3 className="text-xl font-bold text-slate-900">{selectedCustomer.name}</h3>
+                      <p className="flex items-center gap-1.5 text-sm text-slate-500">
+                        <Phone className="h-3.5 w-3.5" /> {selectedCustomer.phone}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/pos?customer_id=${selectedCustomer.id}`)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                    >
+                      <ShoppingCart className="h-3.5 w-3.5" /> Start POS Sale
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/prescriptions?customer_id=${selectedCustomer.id}`)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                    >
+                      <FileText className="h-3.5 w-3.5" /> New Prescription
+                    </button>
+                  </div>
                 </div>
 
-                {/* Allergy Warning */}
-                {hasAllergy(selectedCustomer.allergies) && (
-                  <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 flex items-start gap-2.5">
-                    <AlertTriangle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
-                    <div className="text-sm">
-                      <span className="font-semibold text-red-800">Allergy alert: </span>
-                      <span className="text-red-700">{selectedCustomer.allergies}</span>
+                {isMeaningfulAllergy(selectedCustomer.allergies) && (
+                  <div className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 p-3.5">
+                    <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-wide text-red-800">Documented Allergy Alert</p>
+                      <p className="mt-0.5 text-sm font-medium text-red-700">{selectedCustomer.allergies}</p>
                     </div>
                   </div>
                 )}
 
-                {/* Key Numbers */}
-                <div className="grid grid-cols-3 border border-slate-200 rounded-lg divide-x divide-slate-200">
-                  <div className="p-3.5">
-                    <p className="text-xs text-slate-500">Total Spend</p>
-                    <p className="text-base font-semibold text-slate-900 tabular-nums mt-0.5">
-                      {formatKSh(selectedCustomer.total_purchases)}
+                <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <span className="flex items-center gap-1 text-slate-500"><Mail className="h-3.5 w-3.5" /> Email</span>
+                    <p className="mt-1 truncate font-medium text-slate-800">{selectedCustomer.email || '—'}</p>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <span className="flex items-center gap-1 text-slate-500"><MapPin className="h-3.5 w-3.5" /> Address</span>
+                    <p className="mt-1 truncate font-medium text-slate-800">{selectedCustomer.address || '—'}</p>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <span className="flex items-center gap-1 text-slate-500"><Calendar className="h-3.5 w-3.5" /> DOB</span>
+                    <p className="mt-1 font-medium text-slate-800">
+                      {selectedCustomer.date_of_birth
+                        ? new Date(selectedCustomer.date_of_birth).toLocaleDateString('en-KE')
+                        : '—'}
                     </p>
                   </div>
-                  <div className="p-3.5">
-                    <p className="text-xs text-slate-500">Loyalty Points</p>
-                    <p className="text-base font-semibold text-emerald-700 tabular-nums mt-0.5">
-                      {(selectedCustomer.loyalty_points || 0).toLocaleString()} pts
-                    </p>
-                  </div>
-                  <div className="p-3.5">
-                    <p className="text-xs text-slate-500">Prescriptions</p>
-                    <p className="text-base font-semibold text-slate-900 tabular-nums mt-0.5">
-                      {selectedCustomer.prescriptions?.length ?? 0}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Details Grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm pt-1">
-                  <div className="flex items-center gap-2 text-slate-700">
-                    <Phone className="w-4 h-4 text-slate-400 shrink-0" />
-                    <span className="tabular-nums">{selectedCustomer.phone || 'No phone recorded'}</span>
-                  </div>
-                  <div className="flex items-center gap-2 text-slate-700">
-                    <Mail className="w-4 h-4 text-slate-400 shrink-0" />
-                    <span className="truncate">{selectedCustomer.email || 'No email recorded'}</span>
-                  </div>
-                  <div className="flex items-center gap-2 text-slate-700">
-                    <MapPin className="w-4 h-4 text-slate-400 shrink-0" />
-                    <span>{selectedCustomer.address || 'No address recorded'}</span>
-                  </div>
-                  <div className="flex items-center gap-2 text-slate-700">
-                    <Calendar className="w-4 h-4 text-slate-400 shrink-0" />
-                    <span className="tabular-nums">
-                      {selectedCustomer.date_of_birth ? formatDate(selectedCustomer.date_of_birth) : 'No DOB recorded'}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 text-slate-700 sm:col-span-2">
-                    <Shield className="w-4 h-4 text-slate-400 shrink-0" />
-                    <span>
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <span className="flex items-center gap-1 text-slate-500"><Shield className="h-3.5 w-3.5" /> Insurance</span>
+                    <p className="mt-1 truncate font-medium text-slate-800">
                       {selectedCustomer.insurance_provider
-                        ? `${selectedCustomer.insurance_provider}${selectedCustomer.insurance_number ? ` · Member #${selectedCustomer.insurance_number}` : ''}`
-                        : 'Self-pay (no insurance on file)'}
-                    </span>
+                        ? `${selectedCustomer.insurance_provider}${selectedCustomer.insurance_number ? ` (${selectedCustomer.insurance_number})` : ''}`
+                        : 'Self-pay'}
+                    </p>
                   </div>
                 </div>
 
                 {selectedCustomer.medical_notes && (
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
-                    <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 mb-1">
-                      <FileText className="w-3.5 h-3.5" /> Medical Notes
-                    </div>
-                    <p className="text-slate-700 whitespace-pre-line">{selectedCustomer.medical_notes}</p>
+                  <div className="rounded-xl border border-teal-200 bg-teal-50/70 p-3.5">
+                    <p className="text-xs font-bold text-teal-800">Medical Notes</p>
+                    <p className="mt-1 text-sm text-teal-900">{selectedCustomer.medical_notes}</p>
                   </div>
                 )}
 
-                {/* History Tabs */}
-                <div className="space-y-3 pt-1">
-                  <div className="flex items-center gap-4 border-b border-slate-200">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="rounded-xl bg-amber-50 p-3.5 text-center">
+                    <p className="text-2xl font-bold text-amber-600">{selectedCustomer.loyalty_points || 0}</p>
+                    <p className="text-xs font-medium text-amber-800">Loyalty Points</p>
+                  </div>
+                  <div className="rounded-xl bg-emerald-50 p-3.5 text-center">
+                    <p className="text-xl font-bold text-emerald-700">{formatKSh(selectedCustomer.total_purchases || 0, 0)}</p>
+                    <p className="text-xs font-medium text-emerald-800">Lifetime Spend</p>
+                  </div>
+                </div>
+
+                {/* Tabs: Purchase History & Prescriptions */}
+                <div>
+                  <div className="mb-3 flex gap-1 rounded-lg bg-slate-100 p-1">
                     <button
                       type="button"
-                      onClick={() => setProfileTab('sales')}
-                      className={`pb-2.5 text-sm font-medium border-b-2 transition-colors ${
-                        profileTab === 'sales'
-                          ? 'border-emerald-600 text-emerald-700'
-                          : 'border-transparent text-slate-500 hover:text-slate-800'
+                      onClick={() => setProfileTab('purchases')}
+                      className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition ${
+                        profileTab === 'purchases' ? 'bg-white text-emerald-800 shadow-xs' : 'text-slate-600'
                       }`}
                     >
                       Purchase History ({selectedCustomer.recent_sales?.length || 0})
@@ -1064,41 +862,37 @@ export default function Customers() {
                     <button
                       type="button"
                       onClick={() => setProfileTab('prescriptions')}
-                      className={`pb-2.5 text-sm font-medium border-b-2 transition-colors ${
-                        profileTab === 'prescriptions'
-                          ? 'border-emerald-600 text-emerald-700'
-                          : 'border-transparent text-slate-500 hover:text-slate-800'
+                      className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition ${
+                        profileTab === 'prescriptions' ? 'bg-white text-emerald-800 shadow-xs' : 'text-slate-600'
                       }`}
                     >
                       Prescriptions ({selectedCustomer.prescriptions?.length || 0})
                     </button>
                   </div>
 
-                  {profileLoading ? (
-                    <div className="py-8 flex justify-center">
-                      <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
-                    </div>
-                  ) : profileTab === 'sales' ? (
+                  {profileTab === 'purchases' ? (
                     selectedCustomer.recent_sales && selectedCustomer.recent_sales.length > 0 ? (
-                      <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                      <div className="overflow-hidden rounded-xl border border-slate-200">
                         <table className="w-full text-xs">
                           <thead>
-                            <tr className="bg-slate-50 text-left text-slate-500 border-b border-slate-200">
-                              <th className="px-3.5 py-2 font-medium">Receipt</th>
-                              <th className="px-3.5 py-2 font-medium">Date</th>
-                              <th className="px-3.5 py-2 font-medium">Method</th>
-                              <th className="px-3.5 py-2 font-medium">Status</th>
-                              <th className="px-3.5 py-2 font-medium text-right">Total</th>
+                            <tr className="bg-slate-50 text-left text-slate-600">
+                              <th className="px-3 py-2 font-semibold">Invoice</th>
+                              <th className="px-3 py-2 font-semibold">Date</th>
+                              <th className="px-3 py-2 font-semibold">Method</th>
+                              <th className="px-3 py-2 text-right font-semibold">Total</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
                             {selectedCustomer.recent_sales.map((sale) => (
                               <tr key={sale.id}>
-                                <td className="px-3.5 py-2 font-medium text-slate-900 tabular-nums">#{sale.id}</td>
-                                <td className="px-3.5 py-2 text-slate-600 tabular-nums">{formatDate(sale.created_at)}</td>
-                                <td className="px-3.5 py-2 text-slate-600 capitalize">{sale.payment_method || 'cash'}</td>
-                                <td className="px-3.5 py-2 text-slate-600 capitalize">{sale.status || 'completed'}</td>
-                                <td className="px-3.5 py-2 text-right font-medium text-slate-900 tabular-nums">
+                                <td className="px-3 py-2 font-mono font-semibold text-slate-800">
+                                  {sale.invoice_number || `#${sale.id}`}
+                                </td>
+                                <td className="px-3 py-2 text-slate-500">
+                                  {new Date(sale.created_at).toLocaleDateString('en-KE')}
+                                </td>
+                                <td className="px-3 py-2 capitalize text-slate-600">{sale.payment_method}</td>
+                                <td className="px-3 py-2 text-right font-semibold text-slate-900">
                                   {formatKSh(sale.total_amount)}
                                 </td>
                               </tr>
@@ -1107,52 +901,66 @@ export default function Customers() {
                         </table>
                       </div>
                     ) : (
-                      <p className="text-sm text-slate-500 py-6 text-center">No purchases recorded for this customer yet.</p>
+                      <p className="rounded-xl border border-slate-200 py-6 text-center text-xs text-slate-400">
+                        No completed purchases recorded yet.
+                      </p>
                     )
                   ) : selectedCustomer.prescriptions && selectedCustomer.prescriptions.length > 0 ? (
-                    <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                    <div className="space-y-2">
                       {selectedCustomer.prescriptions.map((rx) => (
-                        <div key={rx.id} className="px-4 py-3 flex items-center justify-between gap-3 text-xs">
+                        <div key={rx.id} className="flex items-center justify-between rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs">
                           <div>
-                            <div className="font-medium text-slate-900">
-                              Rx #{rx.id} · Dr. {rx.doctor_name}
-                            </div>
-                            <div className="text-slate-500 mt-0.5 tabular-nums">
-                              {formatDate(rx.prescription_date)} · {rx.item_count} {rx.item_count === 1 ? 'medicine' : 'medicines'} ·{' '}
-                              <span className="capitalize">{rx.status}</span>
-                            </div>
+                            <p className="font-semibold text-slate-900">
+                              Rx #{rx.id} &bull; Dr. {rx.doctor_name}
+                            </p>
+                            <p className="text-slate-500">
+                              {rx.prescription_date ? new Date(rx.prescription_date).toLocaleDateString('en-KE') : '—'}
+                              {rx.diagnosis ? ` • ${rx.diagnosis}` : ''}
+                              {rx.item_count !== undefined ? ` • ${rx.item_count} item(s)` : ''}
+                            </p>
                           </div>
-                          <Link
-                            to={`/pos?rx=${rx.id}`}
-                            className="inline-flex items-center gap-1 text-emerald-700 font-medium hover:underline whitespace-nowrap shrink-0"
-                          >
-                            Dispense <ArrowUpRight className="w-3.5 h-3.5" />
-                          </Link>
+                          <div className="flex items-center gap-2">
+                            <span className="rounded-full bg-slate-100 px-2 py-0.5 font-semibold capitalize text-slate-700">
+                              {rx.status}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/pos?prescription_id=${rx.id}`)}
+                              className="rounded-lg bg-emerald-50 px-2.5 py-1 font-semibold text-emerald-700 hover:bg-emerald-100"
+                            >
+                              Load POS
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
                   ) : (
-                    <p className="text-sm text-slate-500 py-6 text-center">No prescriptions linked to this customer yet.</p>
+                    <p className="rounded-xl border border-slate-200 py-6 text-center text-xs text-slate-400">
+                      No prescriptions linked to this patient yet.
+                    </p>
                   )}
                 </div>
 
-                <div className="flex items-center justify-between pt-3 border-t border-slate-200">
+                <div className="flex items-center gap-2 border-t border-slate-200 pt-4">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowProfileModal(false)
+                      openEditModal(selectedCustomer)
+                    }}
+                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700"
+                  >
+                    <Edit className="h-4 w-4" /> Edit Profile
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
                       setShowProfileModal(false)
                       setShowDeleteConfirm(true)
                     }}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-red-600 hover:text-red-700"
+                    className="inline-flex items-center gap-2 rounded-lg bg-red-50 px-4 py-2 text-sm font-semibold text-red-600 hover:bg-red-100"
                   >
-                    <Trash2 className="w-3.5 h-3.5" /> Remove Customer
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowProfileModal(false)}
-                    className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors"
-                  >
-                    Close
+                    <Trash2 className="h-4 w-4" /> Delete
                   </button>
                 </div>
               </div>
@@ -1164,34 +972,22 @@ export default function Customers() {
       {/* Delete Confirmation */}
       <AnimatePresence>
         {showDeleteConfirm && selectedCustomer && (
-          <motion.div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
-            variants={backdrop}
-            initial="hidden"
-            animate="visible"
-            exit="exit"
-          >
-            <div className="absolute inset-0 bg-slate-900/40" onClick={() => !deleting && setShowDeleteConfirm(false)} />
-            <motion.div
-              variants={modal}
-              initial="hidden"
-              animate="visible"
-              exit="exit"
-              className="relative bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-sm p-6 text-center"
-            >
-              <div className="w-11 h-11 rounded-full bg-red-50 flex items-center justify-center mx-auto mb-3">
-                <Trash2 className="w-5 h-5 text-red-600" />
+          <motion.div className="fixed inset-0 z-50 flex items-center justify-center p-4" variants={backdrop} initial="hidden" animate="visible" exit="exit">
+            <div className="absolute inset-0 bg-slate-950/50 backdrop-blur-xs" onClick={() => !deleting && setShowDeleteConfirm(false)} />
+            <motion.div variants={modalAnim} initial="hidden" animate="visible" exit="exit" className="relative w-full max-w-sm rounded-2xl bg-white p-6 text-center shadow-2xl">
+              <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-red-100">
+                <Trash2 className="h-6 w-6 text-red-600" />
               </div>
-              <h3 className="text-base font-semibold text-slate-900 mb-1.5">Remove Customer</h3>
-              <p className="text-sm text-slate-500 mb-5">
-                Deactivate <strong className="text-slate-800">{selectedCustomer.name}</strong> from the active directory? Past sales and prescriptions remain preserved.
+              <h3 className="mb-2 text-lg font-bold text-slate-900">Delete Customer</h3>
+              <p className="mb-6 text-sm text-slate-500">
+                Are you sure you want to remove <strong>{selectedCustomer.name}</strong>? Their historical sales will remain intact.
               </p>
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-3">
                 <button
                   type="button"
                   onClick={() => setShowDeleteConfirm(false)}
                   disabled={deleting}
-                  className="flex-1 px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors disabled:opacity-50"
+                  className="flex-1 rounded-lg bg-slate-100 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
                 >
                   Cancel
                 </button>
@@ -1199,10 +995,10 @@ export default function Customers() {
                   type="button"
                   onClick={handleDelete}
                   disabled={deleting}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-red-600 rounded-lg hover:bg-red-700 transition-colors disabled:opacity-50"
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
                 >
-                  {deleting ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
-                  Remove
+                  {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                  Delete
                 </button>
               </div>
             </motion.div>

@@ -3,9 +3,10 @@ import { Outlet, Navigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import Sidebar from './Sidebar'
 import Header from './Header'
+import StationLockScreen from './StationLockScreen'
 
 export default function Layout() {
-  const { isAuthenticated, isLoading } = useAuth()
+  const { isAuthenticated, isLoading, isLocked } = useAuth()
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
 
@@ -63,11 +64,14 @@ export default function Layout() {
         }`}
       >
         <Header onToggleSidebar={handleToggleMobile} />
+        <div role="status" className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">Verified cash receipts only in current reports. Historical records require reconciliation. Clinical dispensing, other payment methods and unreviewed write workflows are held.</div>
 
         <main className="p-4 lg:p-6">
           <Outlet />
         </main>
       </div>
+
+      {isLocked && <StationLockScreen />}
     </div>
   )
 }

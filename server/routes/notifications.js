@@ -1,32 +1,31 @@
 import { first, all, run, json, authenticate } from '../utils/d1.js';
 
 export async function notificationRoutes(request, env, path, db) {
+  const authUser = await authenticate(request, env);
+  if (!authUser) {
+    return json({ error: 'Unauthorized' }, 401);
+  }
+
   const parts = path.split('/').filter(Boolean);
   const method = request.method;
   const segment = parts[0] || '';
   const url = new URL(request.url);
   const searchParams = url.searchParams;
 
-  const authUser = await authenticate(request, env);
-  if (!authUser) {
-    return json({ error: 'Unauthorized' }, 401);
-  }
+  const isPrivileged = authUser.role === 'admin' || authUser.role === 'manager';
 
   if (method === 'GET' && !segment) {
     const isRead = searchParams.get('is_read');
     const type = searchParams.get('type');
-    const userId = searchParams.get('user_id');
-    const page = parseInt(searchParams.get('page')) || 1;
-    const limit = parseInt(searchParams.get('limit')) || 50;
+    const page = Math.max(1, parseInt(searchParams.get('page'), 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit'), 10) || 50));
     const offset = (page - 1) * limit;
 
-    let where = 'WHERE 1=1';
-    const params = [];
+    let where = isPrivileged
+      ? 'WHERE (n.user_id IS NULL OR n.user_id = ?)'
+      : "WHERE (n.user_id IS NULL OR n.user_id = ?) AND n.type != 'security'";
+    const params = [authUser.id];
 
-    if (userId) {
-      where += ' AND n.user_id = ?';
-      params.push(parseInt(userId));
-    }
     if (isRead !== null && isRead !== undefined && isRead !== '') {
       where += ' AND n.is_read = ?';
       params.push(isRead === 'true' ? 1 : 0);
@@ -45,12 +44,25 @@ export async function notificationRoutes(request, env, path, db) {
       [...params, limit, offset]
     );
 
-    const unreadCount = await first(db, 'SELECT COUNT(*) as count FROM notifications WHERE is_read = 0');
+    const unreadWhere = isPrivileged
+      ? 'WHERE is_read = 0 AND (user_id IS NULL OR user_id = ?)'
+      : "WHERE is_read = 0 AND (user_id IS NULL OR user_id = ?) AND type != 'security'";
+    const unreadCount = await first(db, `SELECT COUNT(*) as count FROM notifications ${unreadWhere}`, [authUser.id]);
 
-    return json({ notifications, total, unread_count: unreadCount ? unreadCount.count : 0, page, limit, totalPages: Math.ceil(total / limit) });
+    return json({
+      notifications,
+      total,
+      unread_count: unreadCount ? unreadCount.count : 0,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    });
   }
 
   if (method === 'POST' && !segment) {
+    if (!isPrivileged && authUser.role !== 'pharmacist') {
+      return json({ error: 'Insufficient permissions' }, 403);
+    }
     const body = await request.json().catch(() => ({}));
     const { user_id, type, title, message, priority } = body;
 
@@ -70,19 +82,26 @@ export async function notificationRoutes(request, env, path, db) {
   }
 
   if (method === 'PUT' && segment === 'read-all') {
-    await run(db, 'UPDATE notifications SET is_read = 1');
+    await run(db, 'UPDATE notifications SET is_read = 1 WHERE user_id IS NULL OR user_id = ?', [authUser.id]);
     return json({ message: 'All notifications marked as read' });
   }
 
   if (method === 'PUT' && segment && segment !== 'read-all') {
-    const id = parseInt(segment);
+    const id = parseInt(segment, 10);
     if (isNaN(id)) {
       return json({ error: 'Invalid ID' }, 400);
     }
 
-    const existing = await first(db, 'SELECT id FROM notifications WHERE id = ?', [id]);
+    const existing = await first(
+      db,
+      'SELECT id, user_id FROM notifications WHERE id = ?',
+      [id]
+    );
     if (!existing) {
       return json({ error: 'Notification not found' }, 404);
+    }
+    if (existing.user_id !== null && existing.user_id !== authUser.id && !isPrivileged) {
+      return json({ error: 'Insufficient permissions' }, 403);
     }
 
     await run(db, 'UPDATE notifications SET is_read = 1 WHERE id = ?', [id]);
@@ -100,12 +119,12 @@ export async function notificationRoutes(request, env, path, db) {
 
     const lowStock = await all(
       db,
-      `SELECT m.id, m.brand_name, COALESCE(SUM(b.quantity), 0) as stock
+      `SELECT m.id, m.brand_name, COALESCE(m.reorder_level, 10) as reorder_level, COALESCE(SUM(b.quantity), 0) as stock
        FROM medicines m
        LEFT JOIN batches b ON b.medicine_id = m.id AND b.quantity > 0
        WHERE m.is_active = 1
        GROUP BY m.id
-       HAVING stock <= 10`
+       HAVING stock <= reorder_level`
     );
 
     for (const item of lowStock) {

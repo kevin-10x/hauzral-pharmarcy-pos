@@ -1,6 +1,11 @@
 import { first, all, run, json, authenticate } from '../utils/d1.js';
 
 export async function settingsRoutes(request, env, path, db) {
+  const authUser = await authenticate(request, env);
+  if (!authUser) {
+    return json({ error: 'Unauthorized' }, 401);
+  }
+
   const parts = path.split('/').filter(Boolean);
   const method = request.method;
   const segment = parts[0] || '';
@@ -8,6 +13,9 @@ export async function settingsRoutes(request, env, path, db) {
   const searchParams = url.searchParams;
 
   if (method === 'GET' && segment === 'audit-logs') {
+    if (authUser.role !== 'admin' && authUser.role !== 'manager') {
+      return json({ error: 'Insufficient permissions' }, 403);
+    }
     const page = parseInt(searchParams.get('page')) || 1;
     const limit = parseInt(searchParams.get('limit')) || 50;
     const offset = (page - 1) * limit;

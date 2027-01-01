@@ -99,11 +99,10 @@ export default function Suppliers() {
   const fetchSuppliers = useCallback(async () => {
     try {
       setLoading(true)
-      const res = await get<any>('/suppliers')
-      setSuppliers(Array.isArray(res) ? res : res?.suppliers || [])
+      const res = await get<Supplier[]>('/suppliers')
+      setSuppliers(res)
     } catch {
       toast.error('Failed to load suppliers')
-      setSuppliers([])
     } finally {
       setLoading(false)
     }

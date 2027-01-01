@@ -1,60 +1,54 @@
-import { first, all, run, json, authenticate } from '../utils/d1.js';
+import { first, all, run, json, authenticate, isMeaningfulAllergy } from '../utils/d1.js';
 
 const ALLOWED_STATUSES = new Set(['active', 'partial', 'dispensed', 'expired', 'cancelled']);
 
-function cleanStr(val) {
-  if (val === undefined) return undefined;
-  if (val === null) return null;
-  const trimmed = String(val).trim();
-  return trimmed === '' ? null : trimmed;
-}
+async function getEnrichedPrescription(db, id) {
+  const prescription = await first(
+    db,
+    `SELECT p.*,
+            c.name as customer_name,
+            c.phone as customer_phone,
+            c.allergies as customer_allergies,
+            c.insurance_provider as customer_insurance_provider,
+            (SELECT COUNT(*) FROM sales s WHERE s.prescription_id = p.id) as linked_sales_count
+     FROM prescriptions p
+     LEFT JOIN customers c ON c.id = p.customer_id
+     WHERE p.id = ?`,
+    [id]
+  );
+  if (!prescription) return null;
 
-async function fetchItemsWithStock(db, prescriptionId) {
-  return all(
+  const items = await all(
     db,
     `SELECT pi.*,
             m.brand_name,
             m.generic_name,
             m.strength,
             m.dosage_form,
+            m.default_selling_price as unit_price,
             m.vat_rate,
-            COALESCE(
-              (SELECT b.selling_price FROM batches b WHERE b.medicine_id = m.id AND b.quantity > 0 ORDER BY b.expiry_date ASC LIMIT 1),
-              m.default_selling_price,
-              0
-            ) as unit_price,
-            COALESCE(
-              (SELECT SUM(b.quantity) FROM batches b WHERE b.medicine_id = m.id AND b.quantity > 0),
-              0
-            ) as total_stock
+            m.unit,
+            COALESCE((SELECT SUM(b.quantity) FROM batches b WHERE b.medicine_id = m.id AND b.quantity > 0 AND b.expiry_date >= date('now')), 0) as total_stock
      FROM prescription_items pi
      JOIN medicines m ON m.id = pi.medicine_id
      WHERE pi.prescription_id = ?
      ORDER BY pi.id ASC`,
-    [prescriptionId]
-  );
-}
-
-async function fetchEnrichedPrescription(db, id) {
-  const rx = await first(
-    db,
-    `SELECT p.*,
-            c.name as customer_name,
-            c.phone as customer_phone,
-            c.allergies as customer_allergies,
-            c.insurance_provider as customer_insurance,
-            c.insurance_number as customer_insurance_number
-     FROM prescriptions p
-     LEFT JOIN customers c ON c.id = p.customer_id
-     WHERE p.id = ?`,
     [id]
   );
-  if (!rx) return null;
-  const items = await fetchItemsWithStock(db, id);
-  return { ...rx, items };
+
+  return {
+    ...prescription,
+    has_allergy_alert: isMeaningfulAllergy(prescription.customer_allergies),
+    items,
+  };
 }
 
 export async function prescriptionRoutes(request, env, path, db) {
+  const authUser = await authenticate(request, env);
+  if (!authUser) {
+    return json({ error: 'Unauthorized' }, 401);
+  }
+
   const parts = path.split('/').filter(Boolean);
   const method = request.method;
   const segment = parts[0] || '';
@@ -65,9 +59,9 @@ export async function prescriptionRoutes(request, env, path, db) {
   if (method === 'GET' && !segment) {
     const search = (searchParams.get('search') || '').trim();
     const status = (searchParams.get('status') || '').toLowerCase();
-    const sort = (searchParams.get('sort') || 'recent').toLowerCase();
-    const page = Math.max(1, parseInt(searchParams.get('page')) || 1);
-    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit')) || 50));
+    const customerId = searchParams.get('customer_id');
+    const page = Math.max(1, parseInt(searchParams.get('page'), 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit'), 10) || 50));
     const offset = (page - 1) * limit;
 
     let where = 'WHERE 1=1';
@@ -82,284 +76,234 @@ export async function prescriptionRoutes(request, env, path, db) {
       where += ' AND LOWER(p.status) = ?';
       params.push(status);
     }
+    if (customerId) {
+      where += ' AND p.customer_id = ?';
+      params.push(parseInt(customerId, 10));
+    }
 
-    const orderMap = {
-      recent: 'p.created_at DESC, p.id DESC',
-      oldest: 'p.created_at ASC, p.id ASC',
-      date: 'p.prescription_date DESC, p.id DESC',
-    };
-    const orderBy = orderMap[sort] || 'p.created_at DESC, p.id DESC';
+    const [countRow, rows, statusCounts] = await Promise.all([
+      first(
+        db,
+        `SELECT COUNT(*) as total FROM prescriptions p LEFT JOIN customers c ON c.id = p.customer_id ${where}`,
+        params
+      ),
+      all(
+        db,
+        `SELECT p.*,
+                c.name as customer_name,
+                c.phone as customer_phone,
+                c.allergies as customer_allergies,
+                (SELECT COUNT(*) FROM sales s WHERE s.prescription_id = p.id) as linked_sales_count,
+                (SELECT COUNT(*) FROM prescription_items pi WHERE pi.prescription_id = p.id) as item_count
+         FROM prescriptions p
+         LEFT JOIN customers c ON c.id = p.customer_id
+         ${where}
+         ORDER BY p.prescription_date DESC, p.created_at DESC
+         LIMIT ? OFFSET ?`,
+        [...params, limit, offset]
+      ),
+      all(db, 'SELECT LOWER(status) as status, COUNT(*) as count FROM prescriptions GROUP BY LOWER(status)'),
+    ]);
 
-    const countRow = await first(
-      db,
-      `SELECT COUNT(*) as total FROM prescriptions p LEFT JOIN customers c ON c.id = p.customer_id ${where}`,
-      params
-    );
-    const total = countRow ? countRow.total : 0;
+    // Attach items for quick list display & one-click POS load
+    const rxIds = rows.map((r) => r.id);
+    const itemsByRx = new Map();
+    if (rxIds.length > 0) {
+      const placeholders = rxIds.map(() => '?').join(',');
+      const allItems = await all(
+        db,
+        `SELECT pi.*,
+                m.brand_name, m.generic_name, m.strength, m.dosage_form,
+                m.default_selling_price as unit_price, m.vat_rate,
+                COALESCE((SELECT SUM(b.quantity) FROM batches b WHERE b.medicine_id = m.id AND b.quantity > 0 AND b.expiry_date >= date('now')), 0) as total_stock
+         FROM prescription_items pi
+         JOIN medicines m ON m.id = pi.medicine_id
+         WHERE pi.prescription_id IN (${placeholders})
+         ORDER BY pi.id ASC`,
+        rxIds
+      );
+      for (const item of allItems) {
+        if (!itemsByRx.has(item.prescription_id)) itemsByRx.set(item.prescription_id, []);
+        itemsByRx.get(item.prescription_id).push(item);
+      }
+    }
 
-    const statsRow = await first(
-      db,
-      `SELECT
-        COUNT(*) as all_count,
-        SUM(CASE WHEN LOWER(status) = 'active' THEN 1 ELSE 0 END) as active_count,
-        SUM(CASE WHEN LOWER(status) = 'partial' THEN 1 ELSE 0 END) as partial_count,
-        SUM(CASE WHEN LOWER(status) = 'dispensed' THEN 1 ELSE 0 END) as dispensed_count,
-        SUM(CASE WHEN LOWER(status) = 'expired' THEN 1 ELSE 0 END) as expired_count,
-        SUM(CASE WHEN LOWER(status) = 'cancelled' THEN 1 ELSE 0 END) as cancelled_count
-       FROM prescriptions`,
-      []
-    );
+    const counts = { all: 0, active: 0, partial: 0, dispensed: 0, expired: 0, cancelled: 0 };
+    for (const sc of statusCounts) {
+      const key = sc.status;
+      const cnt = Number(sc.count || 0);
+      counts.all += cnt;
+      if (Object.prototype.hasOwnProperty.call(counts, key)) counts[key] = cnt;
+    }
 
-    const prescriptions = await all(
-      db,
-      `SELECT p.*,
-              c.name as customer_name,
-              c.phone as customer_phone,
-              c.allergies as customer_allergies,
-              c.insurance_provider as customer_insurance
-       FROM prescriptions p
-       LEFT JOIN customers c ON c.id = p.customer_id
-       ${where}
-       ORDER BY ${orderBy}
-       LIMIT ? OFFSET ?`,
-      [...params, limit, offset]
-    );
+    const prescriptions = rows.map((r) => ({
+      ...r,
+      has_allergy_alert: isMeaningfulAllergy(r.customer_allergies),
+      items: itemsByRx.get(r.id) || [],
+    }));
 
-    const prescriptionsWithItems = await Promise.all(
-      prescriptions.map(async (rx) => {
-        const items = await fetchItemsWithStock(db, rx.id);
-        return { ...rx, items };
-      })
-    );
-
+    const total = countRow ? Number(countRow.total) : 0;
     return json({
-      prescriptions: prescriptionsWithItems,
+      prescriptions,
       total,
       page,
       limit,
       totalPages: Math.max(1, Math.ceil(total / limit)),
-      stats: {
-        all: Number(statsRow?.all_count || 0),
-        active: Number(statsRow?.active_count || 0),
-        partial: Number(statsRow?.partial_count || 0),
-        dispensed: Number(statsRow?.dispensed_count || 0),
-        expired: Number(statsRow?.expired_count || 0),
-        cancelled: Number(statsRow?.cancelled_count || 0),
-      },
+      counts,
     });
   }
 
-  if (method === 'PUT' && segment && action === 'dispense') {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-
-    const id = parseInt(segment);
-    if (isNaN(id)) {
-      return json({ error: 'Invalid ID' }, 400);
-    }
-
-    const existing = await first(db, 'SELECT * FROM prescriptions WHERE id = ?', [id]);
-    if (!existing) {
-      return json({ error: 'Prescription not found' }, 404);
-    }
-
-    if (existing.status === 'cancelled' || existing.status === 'expired') {
-      return json({ error: `Cannot dispense a ${existing.status} prescription` }, 400);
-    }
-
-    const body = await request.json().catch(() => ({}));
-
-    if (body && Array.isArray(body.items) && body.items.length > 0) {
-      for (const entry of body.items) {
-        const itemId = parseInt(entry.id);
-        if (isNaN(itemId)) continue;
-        const itemRow = await first(
-          db,
-          'SELECT id, quantity_prescribed FROM prescription_items WHERE id = ? AND prescription_id = ?',
-          [itemId, id]
-        );
-        if (!itemRow) continue;
-        const maxQty = Math.max(0, Number(itemRow.quantity_prescribed || 0));
-        const nextDispensed = Math.min(maxQty, Math.max(0, parseInt(entry.quantity_dispensed) || 0));
-        await run(
-          db,
-          'UPDATE prescription_items SET quantity_dispensed = ? WHERE id = ? AND prescription_id = ?',
-          [nextDispensed, itemId, id]
-        );
-      }
-
-      const updatedItems = await all(
-        db,
-        'SELECT quantity_prescribed, quantity_dispensed FROM prescription_items WHERE prescription_id = ?',
-        [id]
-      );
-      const allDispensed =
-        updatedItems.length > 0 &&
-        updatedItems.every((it) => Number(it.quantity_dispensed || 0) >= Number(it.quantity_prescribed || 0));
-      const anyDispensed = updatedItems.some((it) => Number(it.quantity_dispensed || 0) > 0);
-      const nextStatus = allDispensed ? 'dispensed' : anyDispensed ? 'partial' : 'active';
-      await run(db, 'UPDATE prescriptions SET status = ? WHERE id = ?', [nextStatus, id]);
-    } else {
-      await run(db, "UPDATE prescriptions SET status = 'dispensed' WHERE id = ?", [id]);
-      await run(
-        db,
-        'UPDATE prescription_items SET quantity_dispensed = quantity_prescribed WHERE prescription_id = ?',
-        [id]
-      );
-    }
-
-    const enriched = await fetchEnrichedPrescription(db, id);
-    return json(enriched);
-  }
-
-  if (method === 'PUT' && segment && action === 'status') {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-
-    const id = parseInt(segment);
-    if (isNaN(id)) {
-      return json({ error: 'Invalid ID' }, 400);
-    }
-
-    const existing = await first(db, 'SELECT id FROM prescriptions WHERE id = ?', [id]);
-    if (!existing) {
-      return json({ error: 'Prescription not found' }, 404);
-    }
-
-    const body = await request.json().catch(() => ({}));
-    const nextStatus = String(body.status || '').toLowerCase();
-    if (!ALLOWED_STATUSES.has(nextStatus)) {
-      return json({ error: 'Invalid status value' }, 400);
-    }
-
-    await run(db, 'UPDATE prescriptions SET status = ? WHERE id = ?', [nextStatus, id]);
-    const enriched = await fetchEnrichedPrescription(db, id);
-    return json(enriched);
-  }
-
   if (method === 'GET' && segment) {
-    const id = parseInt(segment);
-    if (isNaN(id)) {
-      return json({ error: 'Invalid ID' }, 400);
-    }
-
-    const enriched = await fetchEnrichedPrescription(db, id);
-    if (!enriched) {
-      return json({ error: 'Prescription not found' }, 404);
-    }
+    const id = parseInt(segment, 10);
+    if (isNaN(id)) return json({ error: 'Invalid prescription ID' }, 400);
+    const enriched = await getEnrichedPrescription(db, id);
+    if (!enriched) return json({ error: 'Prescription not found' }, 404);
     return json(enriched);
   }
 
   if (method === 'POST' && !segment) {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-
     const body = await request.json().catch(() => ({}));
-    const doctor_name = cleanStr(body.doctor_name);
-    if (!doctor_name) {
+    const {
+      customer_id,
+      doctor_name,
+      doctor_license,
+      hospital,
+      prescription_date,
+      diagnosis,
+      notes,
+      image,
+      items,
+      status = 'active',
+    } = body;
+
+    if (!doctor_name || !String(doctor_name).trim()) {
       return json({ error: 'Doctor name is required' }, 400);
     }
 
-    const validItems = Array.isArray(body.items)
-      ? body.items.filter((it) => it && Number(it.medicine_id) > 0)
-      : [];
-    if (validItems.length === 0) {
-      return json({ error: 'At least one medicine is required' }, 400);
+    const rxStatus = ALLOWED_STATUSES.has(String(status).toLowerCase()) ? String(status).toLowerCase() : 'active';
+    const rxDate = prescription_date && String(prescription_date).trim()
+      ? String(prescription_date).trim().split('T')[0]
+      : new Date().toISOString().split('T')[0];
+
+    if (customer_id) {
+      const cust = await first(db, 'SELECT id FROM customers WHERE id = ? AND is_active = 1', [customer_id]);
+      if (!cust) return json({ error: 'Selected patient was not found' }, 404);
     }
 
     const now = new Date().toISOString();
-    const rawDate = cleanStr(body.prescription_date);
-    const prescription_date = rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : now.split('T')[0];
-
-    const customer_id = body.customer_id ? parseInt(body.customer_id) || null : null;
-    let notes = cleanStr(body.notes);
-
-    // Preserve walk-in patient contact details in notes when no customer record is linked
-    const walkInName = !customer_id ? cleanStr(body.patient_name) : null;
-    const walkInPhone = !customer_id ? cleanStr(body.patient_phone) : null;
-    if (walkInName || walkInPhone) {
-      const walkInTag = `Walk-in patient: ${[walkInName, walkInPhone].filter(Boolean).join(' · ')}`;
-      notes = notes ? `${walkInTag}\n${notes}` : walkInTag;
-    }
-
     const info = await run(
       db,
       `INSERT INTO prescriptions (customer_id, doctor_name, doctor_license, hospital, prescription_date, diagnosis, notes, image, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        customer_id,
-        doctor_name,
-        cleanStr(body.doctor_license) ?? null,
-        cleanStr(body.hospital) ?? null,
-        prescription_date,
-        cleanStr(body.diagnosis) ?? null,
-        notes ?? null,
-        cleanStr(body.image) ?? null,
+        customer_id || null,
+        String(doctor_name).trim(),
+        doctor_license ? String(doctor_license).trim() : null,
+        hospital ? String(hospital).trim() : null,
+        rxDate,
+        diagnosis ? String(diagnosis).trim() : null,
+        notes ? String(notes).trim() : null,
+        image || null,
+        rxStatus,
         now,
       ]
     );
 
     const prescriptionId = info.lastInsertRowid;
 
-    for (const item of validItems) {
-      const qtyPrescribed = Math.max(1, parseInt(item.quantity_prescribed) || 1);
-      const qtyDispensed = Math.min(qtyPrescribed, Math.max(0, parseInt(item.quantity_dispensed) || 0));
-      await run(
-        db,
-        `INSERT INTO prescription_items (prescription_id, medicine_id, dosage, frequency, duration, quantity_prescribed, quantity_dispensed, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          prescriptionId,
-          parseInt(item.medicine_id),
-          cleanStr(item.dosage) ?? null,
-          cleanStr(item.frequency) ?? null,
-          cleanStr(item.duration) ?? null,
-          qtyPrescribed,
-          qtyDispensed,
-          cleanStr(item.notes) ?? null,
-        ]
-      );
+    if (items && Array.isArray(items)) {
+      for (const item of items) {
+        if (!item.medicine_id) continue;
+        await run(
+          db,
+          `INSERT INTO prescription_items (prescription_id, medicine_id, dosage, frequency, duration, quantity_prescribed, quantity_dispensed, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            prescriptionId,
+            Number(item.medicine_id),
+            item.dosage || null,
+            item.frequency || null,
+            item.duration || null,
+            Math.max(1, parseInt(item.quantity_prescribed, 10) || 1),
+            Math.max(0, parseInt(item.quantity_dispensed, 10) || 0),
+            item.notes || null,
+          ]
+        );
+      }
     }
 
-    const enriched = await fetchEnrichedPrescription(db, prescriptionId);
+    const enriched = await getEnrichedPrescription(db, prescriptionId);
     return json(enriched, 201);
   }
 
-  if (method === 'PUT' && segment && !action) {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-
-    const id = parseInt(segment);
-    if (isNaN(id)) {
-      return json({ error: 'Invalid ID' }, 400);
-    }
+  // PUT /prescriptions/:id/dispense (supports full or partial per-item dispensing)
+  if ((method === 'PUT' || method === 'POST') && segment && action === 'dispense') {
+    const id = parseInt(segment, 10);
+    if (isNaN(id)) return json({ error: 'Invalid prescription ID' }, 400);
 
     const existing = await first(db, 'SELECT * FROM prescriptions WHERE id = ?', [id]);
-    if (!existing) {
-      return json({ error: 'Prescription not found' }, 404);
-    }
+    if (!existing) return json({ error: 'Prescription not found' }, 404);
 
     const body = await request.json().catch(() => ({}));
-    const nextDoctor = body.doctor_name !== undefined ? cleanStr(body.doctor_name) : existing.doctor_name;
-    if (!nextDoctor) {
-      return json({ error: 'Doctor name cannot be empty' }, 400);
+    const rxItems = await all(db, 'SELECT * FROM prescription_items WHERE prescription_id = ?', [id]);
+
+    if (body && Array.isArray(body.items) && body.items.length > 0) {
+      const updateMap = new Map(body.items.map((i) => [Number(i.id), i]));
+      let allDone = rxItems.length > 0;
+      let anyDone = false;
+
+      for (const rxi of rxItems) {
+        const update = updateMap.get(Number(rxi.id));
+        let nextDispensed = Number(rxi.quantity_dispensed || 0);
+        if (update && update.quantity_dispensed !== undefined) {
+          const requested = Math.floor(Number(update.quantity_dispensed));
+          if (!Number.isFinite(requested) || requested < 0) {
+            return json({ error: 'Dispensed quantity must be a non-negative number' }, 400);
+          }
+          nextDispensed = Math.min(Number(rxi.quantity_prescribed || 0), requested);
+          await run(db, 'UPDATE prescription_items SET quantity_dispensed = ? WHERE id = ?', [nextDispensed, rxi.id]);
+        }
+        if (nextDispensed > 0) anyDone = true;
+        if (nextDispensed < Number(rxi.quantity_prescribed || 0)) allDone = false;
+      }
+
+      const nextStatus = allDone ? 'dispensed' : anyDone ? 'partial' : 'active';
+      await run(db, 'UPDATE prescriptions SET status = ? WHERE id = ?', [nextStatus, id]);
+    } else {
+      // Full dispense
+      await run(db, 'UPDATE prescription_items SET quantity_dispensed = quantity_prescribed WHERE prescription_id = ?', [id]);
+      await run(db, "UPDATE prescriptions SET status = 'dispensed' WHERE id = ?", [id]);
     }
 
-    const nextStatus =
-      body.status !== undefined && ALLOWED_STATUSES.has(String(body.status).toLowerCase())
-        ? String(body.status).toLowerCase()
-        : existing.status;
+    const enriched = await getEnrichedPrescription(db, id);
+    return json(enriched);
+  }
 
-    const rawDate = body.prescription_date !== undefined ? cleanStr(body.prescription_date) : existing.prescription_date;
-    const nextDate = rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : existing.prescription_date;
+  if (method === 'PUT' && segment && !action) {
+    const id = parseInt(segment, 10);
+    if (isNaN(id)) return json({ error: 'Invalid prescription ID' }, 400);
+
+    const existing = await first(db, 'SELECT * FROM prescriptions WHERE id = ?', [id]);
+    if (!existing) return json({ error: 'Prescription not found' }, 404);
+
+    const body = await request.json().catch(() => ({}));
+    const has = (k) => Object.prototype.hasOwnProperty.call(body, k);
+
+    let nextStatus = existing.status;
+    if (has('status') && body.status) {
+      const candidate = String(body.status).toLowerCase();
+      if (!ALLOWED_STATUSES.has(candidate)) {
+        return json({ error: 'Invalid prescription status' }, 400);
+      }
+      nextStatus = candidate;
+    }
+
+    const nextDoctor = has('doctor_name') ? String(body.doctor_name || '').trim() : existing.doctor_name;
+    if (!nextDoctor) return json({ error: 'Doctor name is required' }, 400);
+
+    const nextDate = has('prescription_date') && body.prescription_date
+      ? String(body.prescription_date).trim().split('T')[0]
+      : existing.prescription_date;
 
     await run(
       db,
@@ -375,109 +319,88 @@ export async function prescriptionRoutes(request, env, path, db) {
         status = ?
        WHERE id = ?`,
       [
-        body.customer_id !== undefined ? (body.customer_id ? parseInt(body.customer_id) || null : null) : existing.customer_id,
+        has('customer_id') ? (body.customer_id || null) : existing.customer_id,
         nextDoctor,
-        body.doctor_license !== undefined ? cleanStr(body.doctor_license) : existing.doctor_license,
-        body.hospital !== undefined ? cleanStr(body.hospital) : existing.hospital,
+        has('doctor_license') ? (body.doctor_license ? String(body.doctor_license).trim() : null) : existing.doctor_license,
+        has('hospital') ? (body.hospital ? String(body.hospital).trim() : null) : existing.hospital,
         nextDate,
-        body.diagnosis !== undefined ? cleanStr(body.diagnosis) : existing.diagnosis,
-        body.notes !== undefined ? cleanStr(body.notes) : existing.notes,
-        body.image !== undefined ? cleanStr(body.image) : existing.image,
+        has('diagnosis') ? (body.diagnosis ? String(body.diagnosis).trim() : null) : existing.diagnosis,
+        has('notes') ? (body.notes ? String(body.notes).trim() : null) : existing.notes,
+        has('image') ? (body.image || null) : existing.image,
         nextStatus,
         id,
       ]
     );
 
-    if (body.replace_items === true && Array.isArray(body.items)) {
-      const validItems = body.items.filter((it) => it && Number(it.medicine_id) > 0);
-      await run(db, 'DELETE FROM prescription_items WHERE prescription_id = ?', [id]);
-      for (const item of validItems) {
-        const qtyPrescribed = Math.max(1, parseInt(item.quantity_prescribed) || 1);
-        const qtyDispensed = Math.min(qtyPrescribed, Math.max(0, parseInt(item.quantity_dispensed) || 0));
-        await run(
-          db,
-          `INSERT INTO prescription_items (prescription_id, medicine_id, dosage, frequency, duration, quantity_prescribed, quantity_dispensed, notes)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            id,
-            parseInt(item.medicine_id),
-            cleanStr(item.dosage) ?? null,
-            cleanStr(item.frequency) ?? null,
-            cleanStr(item.duration) ?? null,
-            qtyPrescribed,
-            qtyDispensed,
-            cleanStr(item.notes) ?? null,
-          ]
-        );
+    if (body.items && Array.isArray(body.items)) {
+      const incomingIds = new Set(body.items.filter((it) => it.id).map((it) => Number(it.id)));
+      const existingItems = await all(db, 'SELECT id FROM prescription_items WHERE prescription_id = ?', [id]);
+      for (const ei of existingItems) {
+        if (!incomingIds.has(Number(ei.id))) {
+          await run(db, 'DELETE FROM prescription_items WHERE id = ? AND prescription_id = ?', [ei.id, id]);
+        }
       }
-    } else if (Array.isArray(body.items)) {
+
       for (const item of body.items) {
+        if (!item.medicine_id) continue;
         if (item.id) {
           await run(
             db,
             `UPDATE prescription_items SET
-              dosage = COALESCE(?, dosage),
-              frequency = COALESCE(?, frequency),
-              duration = COALESCE(?, duration),
-              quantity_prescribed = COALESCE(?, quantity_prescribed),
-              quantity_dispensed = COALESCE(?, quantity_dispensed),
-              notes = COALESCE(?, notes)
+              medicine_id = ?,
+              dosage = ?,
+              frequency = ?,
+              duration = ?,
+              quantity_prescribed = ?,
+              quantity_dispensed = ?,
+              notes = ?
              WHERE id = ? AND prescription_id = ?`,
             [
-              cleanStr(item.dosage) ?? null,
-              cleanStr(item.frequency) ?? null,
-              cleanStr(item.duration) ?? null,
-              item.quantity_prescribed !== undefined ? Math.max(1, parseInt(item.quantity_prescribed) || 1) : null,
-              item.quantity_dispensed !== undefined ? Math.max(0, parseInt(item.quantity_dispensed) || 0) : null,
-              cleanStr(item.notes) ?? null,
-              parseInt(item.id),
+              Number(item.medicine_id),
+              item.dosage || null,
+              item.frequency || null,
+              item.duration || null,
+              Math.max(1, parseInt(item.quantity_prescribed, 10) || 1),
+              Math.max(0, parseInt(item.quantity_dispensed, 10) || 0),
+              item.notes || null,
+              Number(item.id),
               id,
             ]
           );
-        } else if (Number(item.medicine_id) > 0) {
-          const qtyPrescribed = Math.max(1, parseInt(item.quantity_prescribed) || 1);
+        } else {
           await run(
             db,
             `INSERT INTO prescription_items (prescription_id, medicine_id, dosage, frequency, duration, quantity_prescribed, quantity_dispensed, notes)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               id,
-              parseInt(item.medicine_id),
-              cleanStr(item.dosage) ?? null,
-              cleanStr(item.frequency) ?? null,
-              cleanStr(item.duration) ?? null,
-              qtyPrescribed,
-              Math.max(0, parseInt(item.quantity_dispensed) || 0),
-              cleanStr(item.notes) ?? null,
+              Number(item.medicine_id),
+              item.dosage || null,
+              item.frequency || null,
+              item.duration || null,
+              Math.max(1, parseInt(item.quantity_prescribed, 10) || 1),
+              Math.max(0, parseInt(item.quantity_dispensed, 10) || 0),
+              item.notes || null,
             ]
           );
         }
       }
     }
 
-    const enriched = await fetchEnrichedPrescription(db, id);
+    const enriched = await getEnrichedPrescription(db, id);
     return json(enriched);
   }
 
-  if (method === 'DELETE' && segment) {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-
-    const id = parseInt(segment);
-    if (isNaN(id)) {
-      return json({ error: 'Invalid ID' }, 400);
-    }
+  if (method === 'DELETE' && segment && !action) {
+    const id = parseInt(segment, 10);
+    if (isNaN(id)) return json({ error: 'Invalid prescription ID' }, 400);
 
     const existing = await first(db, 'SELECT id FROM prescriptions WHERE id = ?', [id]);
-    if (!existing) {
-      return json({ error: 'Prescription not found' }, 404);
-    }
+    if (!existing) return json({ error: 'Prescription not found' }, 404);
 
     const linkedSale = await first(db, 'SELECT id FROM sales WHERE prescription_id = ? LIMIT 1', [id]);
     if (linkedSale) {
-      return json({ error: `Cannot delete prescription linked to sale #${linkedSale.id}. Mark it cancelled instead.` }, 409);
+      return json({ error: 'Cannot delete this prescription because it is linked to a completed sale. Mark it as Cancelled instead.' }, 409);
     }
 
     await run(db, 'DELETE FROM prescription_items WHERE prescription_id = ?', [id]);
@@ -487,4 +410,3 @@ export async function prescriptionRoutes(request, env, path, db) {
 
   return json({ error: 'Not found' }, 404);
 }
-

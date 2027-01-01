@@ -37,12 +37,35 @@ function formatKSh(amount: number): string {
   return `KSh ${amount.toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
-function renderMarkdown(text: string): string {
-  return text
-    .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-    .replace(/\*(.*?)\*/g, '<em>$1</em>')
-    .replace(/`(.*?)`/g, '<code class="bg-gray-200 px-1 rounded text-sm">$1</code>')
-    .replace(/\n/g, '<br />')
+function renderInline(line: string, lineKey: number) {
+  const tokens = line.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g)
+  return tokens.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return <strong key={`${lineKey}-${idx}`}>{part.slice(2, -2)}</strong>
+    }
+    if (part.startsWith('`') && part.endsWith('`')) {
+      return (
+        <code key={`${lineKey}-${idx}`} className="rounded bg-slate-200 px-1 text-xs">
+          {part.slice(1, -1)}
+        </code>
+      )
+    }
+    if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
+      return <em key={`${lineKey}-${idx}`}>{part.slice(1, -1)}</em>
+    }
+    return <span key={`${lineKey}-${idx}`}>{part}</span>
+  })
+}
+
+function SafeMessageText({ text }: { text: string }) {
+  const lines = text.split('\n')
+  return (
+    <div className="space-y-1 text-sm leading-relaxed">
+      {lines.map((line, i) =>
+        line.trim() === '' ? <div key={i} className="h-1.5" /> : <p key={i}>{renderInline(line, i)}</p>
+      )}
+    </div>
+  )
 }
 
 const welcomeMessage: Message = {
@@ -95,12 +118,13 @@ export default function AIAssistant() {
         timestamp: new Date(),
       }
       setMessages((prev) => [...prev, aiMessage])
-    } catch {
-      toast.error('Failed to get AI response')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to get AI response'
+      toast.error(msg)
       const errorMessage: Message = {
         id: (Date.now() + 1).toString(),
         role: 'ai',
-        content: 'Sorry, I encountered an error processing your request. Please try again.',
+        content: msg,
         timestamp: new Date(),
       }
       setMessages((prev) => [...prev, errorMessage])
@@ -173,10 +197,7 @@ export default function AIAssistant() {
                 }`}
               >
                 {message.role === 'ai' ? (
-                  <div
-                    className="text-sm leading-relaxed prose-sm max-w-none"
-                    dangerouslySetInnerHTML={{ __html: renderMarkdown(message.content) }}
-                  />
+                  <SafeMessageText text={message.content} />
                 ) : (
                   <p className="text-sm leading-relaxed">{message.content}</p>
                 )}

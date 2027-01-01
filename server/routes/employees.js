@@ -2,6 +2,14 @@ import bcrypt from 'bcryptjs';
 import { first, all, run, json, authenticate } from '../utils/d1.js';
 
 export async function employeeRoutes(request, env, path, db) {
+  const authUser = await authenticate(request, env);
+  if (!authUser) {
+    return json({ error: 'Unauthorized' }, 401);
+  }
+  if (authUser.role !== 'admin' && authUser.role !== 'manager' && authUser.role !== 'pharmacist') {
+    return json({ error: 'Insufficient permissions' }, 403);
+  }
+
   const parts = path.split('/').filter(Boolean);
   const method = request.method;
   const segment = parts[0] || '';

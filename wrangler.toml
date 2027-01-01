@@ -2,6 +2,7 @@ name = "phamarcy-pos"
 main = "server/worker.js"
 compatibility_date = "2025-01-01"
 compatibility_flags = ["nodejs_compat"]
+preview_urls = false
 account_id = "72e2e322ec1c23d1c20de1f2b0cf8cb5"
 
 # Static assets (production frontend build)
@@ -9,6 +10,7 @@ account_id = "72e2e322ec1c23d1c20de1f2b0cf8cb5"
 directory = "dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
+run_worker_first = true
 
 # Cloudflare D1 Database binding
 [[d1_databases]]
@@ -17,6 +19,7 @@ database_name = "pharmacy-pos-db"
 database_id = "19f3ca3b-9755-435f-87c9-54260d902f59"
 
 # Environment variables
-# IMPORTANT: Set JWT_SECRET securely via: npx wrangler secret put JWT_SECRET
+# Locked until the reviewed installation and staff enrollment are complete.
 [vars]
 DEMO_MODE = "false"
+PHARMACY_MODE = "locked"
