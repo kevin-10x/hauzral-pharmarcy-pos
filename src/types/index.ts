@@ -7,6 +7,7 @@ export interface User {
   role: 'admin' | 'pharmacist' | 'cashier' | 'manager'
   phone: string
   is_active: boolean
+  has_pin?: boolean
   created_at: string
 }
 
@@ -44,6 +45,7 @@ export interface Batch {
   id: number
   medicine_id: number
   medicine_name: string
+  brand_name?: string
   batch_number: string
   quantity: number
   initial_quantity: number
@@ -76,10 +78,13 @@ export interface Customer {
   date_of_birth: string
   medical_notes: string
   allergies: string
+  has_allergy_alert?: boolean
   loyalty_points: number
   insurance_provider: string
   insurance_number: string
   total_purchases: number
+  purchase_count?: number
+  prescription_count?: number
   created_at?: string
 }
 
@@ -92,6 +97,8 @@ export interface SaleItem {
   quantity: number
   unit_price: number
   discount: number
+  vat_rate?: number
+  vat_amount?: number
   subtotal: number
   brand_name: string
   generic_name: string
@@ -101,6 +108,7 @@ export interface SaleItem {
 
 export interface Sale {
   id: number
+  invoice_number?: string
   customer_id: number
   customer_name: string
   cashier_name: string
@@ -109,8 +117,10 @@ export interface Sale {
   subtotal: number
   vat_amount: number
   discount_amount: number
+  discount_type?: 'amount' | 'percent'
   total_amount: number
   payment_method: string
+  payment_reference?: string
   amount_paid: number
   change_amount: number
   status: string
@@ -134,24 +144,29 @@ export interface PrescriptionItem {
   unit_price?: number
   vat_rate?: number
   total_stock?: number
+  prescription_required?: boolean | number
 }
 
 export interface Prescription {
+  item_count?: number
+  clinical_verified?: boolean
+  valid_until?: string
   id: number
-  customer_id: number | null
-  customer_name: string | null
-  customer_phone?: string | null
-  customer_allergies?: string | null
-  customer_insurance?: string | null
-  customer_insurance_number?: string | null
+  customer_id: number
+  customer_name: string
+  customer_phone?: string
+  customer_allergies?: string
+  has_allergy_alert?: boolean
   doctor_name: string
   doctor_license: string
   hospital: string
   prescription_date: string
   diagnosis: string
-  notes?: string | null
-  status: string
+  notes?: string
+  status: 'active' | 'partial' | 'dispensed' | 'expired' | 'cancelled' | string
+  linked_sales_count?: number
   items: PrescriptionItem[]
+  created_at?: string
 }
 
 export interface Expense {

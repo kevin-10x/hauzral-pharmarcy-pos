@@ -1,6 +1,15 @@
 import { first, all, run, json, authenticate } from '../utils/d1.js';
 
+function round2(n) {
+  return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+}
+
 export async function posRoutes(request, env, path, db) {
+  const authUser = await authenticate(request, env);
+  if (!authUser) {
+    return json({ error: 'Unauthorized' }, 401);
+  }
+
   const parts = path.split('/').filter(Boolean);
   const method = request.method;
   const segment = parts[0] || '';
@@ -8,231 +17,130 @@ export async function posRoutes(request, env, path, db) {
   const searchParams = url.searchParams;
 
   if (method === 'POST' && segment === 'sale') {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
+    return json({error:'Legacy checkout disabled. Use the secure cash sale API. No payment was recorded.'},503);
+  }
 
+  if (method === 'POST' && segment === 'shift' && parts[1] === 'open') {
     const body = await request.json().catch(() => ({}));
-    const { items, customer_id, prescription_id, payment_method, discount_amount, notes, amount_paid, branch_id, loyalty_points_redeemed } = body;
+    const openShift = await first(
+      db,
+      `SELECT * FROM cashier_shifts WHERE user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1`,
+      [authUser.id]
+    );
+    if (openShift) return json({ error: 'An open shift already exists', shift: openShift }, 409);
 
-    if (!items || !Array.isArray(items) || items.length === 0) {
-      return json({ error: 'Items array is required' }, 400);
+    const openingFloat = Number(body.opening_float);
+    if (!Number.isFinite(openingFloat) || openingFloat < 0) {
+      return json({ error: 'Opening float must be a non-negative number' }, 400);
     }
 
     const now = new Date().toISOString();
-
-    let subtotal = 0;
-    const saleItemsData = [];
-    const lineVatEntries = [];
-
-    for (const item of items) {
-      const qtyRequested = Number(item?.quantity);
-      if (!Number.isInteger(qtyRequested) || qtyRequested <= 0) {
-        return json({ error: 'Each cart item must have a positive whole-number quantity' }, 400);
-      }
-
-      const medicine = await first(
-        db,
-        'SELECT id, brand_name, default_selling_price, vat_rate FROM medicines WHERE id = ? AND is_active = 1',
-        [item.medicine_id]
-      );
-      if (!medicine) {
-        return json({ error: `Medicine ${item.medicine_id} not found` }, 404);
-      }
-
-      const vatRateRaw = medicine.vat_rate;
-      const itemVatRate = vatRateRaw !== null && vatRateRaw !== undefined ? Number(vatRateRaw) : 16;
-      const safeVatRate = Number.isFinite(itemVatRate) && itemVatRate >= 0 ? itemVatRate : 16;
-
-      const batches = await all(
-        db,
-        'SELECT id, selling_price, expiry_date, quantity FROM batches WHERE medicine_id = ? AND quantity > 0 ORDER BY expiry_date ASC',
-        [item.medicine_id]
-      );
-
-      let remainingQty = qtyRequested;
-      const itemBatches = [];
-      let itemTotalPrice = 0;
-
-      for (const batch of batches) {
-        if (remainingQty <= 0) break;
-        const qty = Math.min(remainingQty, batch.quantity);
-        remainingQty -= qty;
-
-        const price = Number(batch.selling_price || medicine.default_selling_price || 0);
-
-        itemBatches.push({
-          batch_id: batch.id,
-          quantity: qty,
-          unit_price: price,
-        });
-
-        itemTotalPrice += qty * price;
-      }
-
-      if (remainingQty > 0) {
-        return json(
-          { error: `Insufficient stock for ${medicine.brand_name}. Available: ${qtyRequested - remainingQty}, Requested: ${qtyRequested}` },
-          400
-        );
-      }
-
-      subtotal += itemTotalPrice;
-      lineVatEntries.push({ lineTotal: itemTotalPrice, vatRate: safeVatRate });
-
-      for (const ib of itemBatches) {
-        saleItemsData.push({
-          medicine_id: item.medicine_id,
-          batch_id: ib.batch_id,
-          quantity: ib.quantity,
-          unit_price: ib.unit_price,
-          discount: 0,
-          subtotal: ib.quantity * ib.unit_price,
-        });
-      }
-    }
-
-    subtotal = Math.round(subtotal * 100) / 100;
-    const rawDiscount = Number(discount_amount ?? body.discount ?? 0);
-    const discountAmt = Number.isFinite(rawDiscount)
-      ? Math.round(Math.min(Math.max(0, rawDiscount), subtotal) * 100) / 100
-      : 0;
-
-    // Distribute discount proportionally across line items before computing per-item VAT
-    const discountRatio = subtotal > 0 ? (subtotal - discountAmt) / subtotal : 1;
-    let vat = 0;
-    let taxableAmount = 0;
-    let exemptAmount = 0;
-
-    for (const entry of lineVatEntries) {
-      const discountedLine = entry.lineTotal * discountRatio;
-      if (entry.vatRate > 0) {
-        taxableAmount += discountedLine;
-        vat += discountedLine * (entry.vatRate / 100);
-      } else {
-        exemptAmount += discountedLine;
-      }
-    }
-
-    vat = Math.round(vat * 100) / 100;
-    taxableAmount = Math.round(taxableAmount * 100) / 100;
-    exemptAmount = Math.round(exemptAmount * 100) / 100;
-    const total = Math.round((subtotal - discountAmt + vat) * 100) / 100;
-
-    const methodNormalized = ['cash', 'mpesa', 'card', 'insurance'].includes(payment_method)
-      ? payment_method
-      : 'cash';
-
-    const requestedPaid = amount_paid !== undefined && amount_paid !== null && amount_paid !== ''
-      ? Number(amount_paid)
-      : total;
-
-    if (!Number.isFinite(requestedPaid) || requestedPaid < 0) {
-      return json({ error: 'Invalid payment amount' }, 400);
-    }
-
-    if (methodNormalized === 'cash' && requestedPaid + 0.01 < total) {
-      return json({ error: `Insufficient cash tendered. Total due is KSh ${total.toFixed(2)}` }, 400);
-    }
-
-    const paidAmount = Math.round(requestedPaid * 100) / 100;
-    const changeAmount = Math.round(Math.max(0, paidAmount - total) * 100) / 100;
-    const invoiceNumber = 'INV-' + (1000 + Math.floor(Math.random() * 9000));
-
     const info = await run(
       db,
-      `INSERT INTO sales (customer_id, user_id, branch_id, prescription_id, subtotal, vat_amount, discount_amount, total_amount, payment_method, amount_paid, change_amount, loyalty_points_earned, loyalty_points_redeemed, status, notes, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'completed', ?, ?)`,
-      [
-        customer_id || null, authUser.id, branch_id || 1, prescription_id || null,
-        subtotal, vat, discountAmt, total, methodNormalized,
-        paidAmount, changeAmount, Math.max(0, Number(loyalty_points_redeemed) || 0),
-        notes || null, now
-      ]
+      `INSERT INTO cashier_shifts (user_id, branch_id, opening_float, status, opened_at)
+       VALUES (?, ?, ?, 'open', ?)`,
+      [authUser.id, body.branch_id || 1, openingFloat, now]
     );
+    const shift = await first(db, 'SELECT * FROM cashier_shifts WHERE id = ?', [info.lastInsertRowid]);
+    return json(shift, 201);
+  }
 
-    const saleId = info.lastInsertRowid;
+  if (method === 'POST' && segment === 'shift' && parts[1] === 'close') {
+    const body = await request.json().catch(() => ({}));
+    const shift = await first(
+      db,
+      `SELECT * FROM cashier_shifts WHERE user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1`,
+      [authUser.id]
+    );
+    if (!shift) return json({ error: 'No open shift found' }, 404);
 
-    // Record payment
-    const paymentRef = (methodNormalized === 'mpesa')
-      ? ('MP' + Math.random().toString(36).substring(2, 9).toUpperCase())
-      : (methodNormalized === 'card' ? ('CARD-' + Math.floor(Math.random() * 89999 + 10000)) : ('CASH-' + saleId));
-
+    const cashSales = await first(
+      db,
+      `SELECT COALESCE(SUM(total_amount), 0) AS total
+       FROM sales
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND user_id = ?
+         AND payment_method = 'cash'
+         AND created_at >= ?`,
+      [authUser.id, shift.opened_at]
+    );
+    const expectedCash = round2(Number(shift.opening_float) + Number(cashSales?.total || 0));
+    const closingCash = Number(body.closing_cash);
+    if (!Number.isFinite(closingCash) || closingCash < 0) {
+      return json({ error: 'Valid closing_cash is required' }, 400);
+    }
+    const difference = round2(closingCash - expectedCash);
+    const now = new Date().toISOString();
     await run(
       db,
-      "INSERT INTO payments (sale_id, customer_id, amount, method, reference, status, created_at) VALUES (?, ?, ?, ?, ?, 'completed', ?)",
-      [saleId, customer_id || null, total, methodNormalized, paymentRef, now]
+      `UPDATE cashier_shifts
+       SET closing_cash = ?, expected_cash = ?, difference = ?, status = 'closed',
+           closed_at = ?, notes = ?
+       WHERE id = ?`,
+      [closingCash, expectedCash, difference, now, body.notes || null, shift.id]
     );
+    const closed = await first(db, 'SELECT * FROM cashier_shifts WHERE id = ?', [shift.id]);
+    return json(closed);
+  }
 
-    for (const item of saleItemsData) {
-      await run(
-        db,
-        'INSERT INTO sale_items (sale_id, medicine_id, batch_id, quantity, unit_price, discount, subtotal) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [saleId, item.medicine_id, item.batch_id, item.quantity, item.unit_price, item.discount, item.subtotal]
-      );
-
-      await run(
-        db,
-        'UPDATE batches SET quantity = MAX(0, quantity - ?) WHERE id = ?',
-        [item.quantity, item.batch_id]
-      );
-
-      await run(
-        db,
-        `INSERT INTO inventory_adjustments (medicine_id, batch_id, adjustment_type, quantity, reason, user_id, created_at)
-         VALUES (?, ?, 'decrease', ?, ?, ?, ?)`,
-        [item.medicine_id, item.batch_id, item.quantity, `Sale #${saleId}`, authUser.id, now]
-      );
-    }
-
-    if (prescription_id) {
-      await run(db, "UPDATE prescriptions SET status = 'dispensed' WHERE id = ?", [prescription_id]);
-      await run(db, "UPDATE prescription_items SET quantity_dispensed = quantity_prescribed WHERE prescription_id = ?", [prescription_id]);
-    }
-
-    let loyaltyPointsEarned = 0;
-    if (customer_id) {
-      loyaltyPointsEarned = Math.floor(total / 100);
-      await run(db, 'UPDATE customers SET loyalty_points = loyalty_points + ?, total_purchases = total_purchases + ? WHERE id = ?', [loyaltyPointsEarned, total, customer_id]);
-      await run(db, 'UPDATE sales SET loyalty_points_earned = ? WHERE id = ?', [loyaltyPointsEarned, saleId]);
-    }
-
-    const sale = await first(db, 'SELECT * FROM sales WHERE id = ?', [saleId]);
-    const fullItems = await all(
+  if (method === 'GET' && segment === 'shift' && parts[1] === 'current') {
+    const shift = await first(
       db,
-      `SELECT si.*, m.brand_name, m.generic_name, m.strength, m.vat_rate
-       FROM sale_items si
-       JOIN medicines m ON m.id = si.medicine_id
-       WHERE si.sale_id = ?`,
-      [saleId]
+      `SELECT * FROM cashier_shifts WHERE user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1`,
+      [authUser.id]
     );
+    return json(shift || null);
+  }
 
-    return json({
-      ...sale,
-      total: sale.total_amount,
-      taxable_amount: taxableAmount,
-      exempt_amount: exemptAmount,
-      invoice_number: invoiceNumber,
-      payment_reference: paymentRef,
-      cashier_name: authUser.full_name || authUser.username,
-      items: fullItems,
-    }, 201);
+  if (method === 'GET' && segment === 'till-reconciliation') {
+    const date = searchParams.get('date') || new Date().toISOString().split('T')[0];
+    const branchId = searchParams.get('branch_id');
+    let branchClause = '';
+    const params = [date];
+    if (branchId) {
+      branchClause = ' AND branch_id = ?';
+      params.push(parseInt(branchId, 10));
+    }
+    const methods = await all(
+      db,
+      `SELECT payment_method, COUNT(*) AS transaction_count,
+              COALESCE(SUM(total_amount), 0) AS sales_total,
+              COALESCE(SUM(amount_paid), 0) AS amount_received
+       FROM sales
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) = ?${branchClause}
+       GROUP BY payment_method
+       ORDER BY payment_method`,
+      params
+    );
+    const totals = await first(
+      db,
+      `SELECT COALESCE(SUM(total_amount), 0) AS sales_total,
+              COALESCE(SUM(discount_amount), 0) AS discounts,
+              COALESCE(SUM(vat_amount), 0) AS vat
+       FROM sales
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) = ?${branchClause}`,
+      params
+    );
+    const shifts = await all(
+      db,
+      `SELECT cs.*, u.full_name AS cashier_name
+       FROM cashier_shifts cs
+       LEFT JOIN users u ON u.id = cs.user_id
+       WHERE DATE(cs.opened_at) = ?${branchId ? ' AND cs.branch_id = ?' : ''}
+       ORDER BY cs.opened_at DESC`,
+      branchId ? [date, parseInt(branchId, 10)] : [date]
+    );
+    return json({ date, methods, totals: totals || {}, shifts });
   }
 
   if (method === 'GET' && segment === 'sales') {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-    const page = parseInt(searchParams.get('page')) || 1;
-    const limit = parseInt(searchParams.get('limit')) || 50;
+    const page = Math.max(1, parseInt(searchParams.get('page'), 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(searchParams.get('limit'), 10) || 50));
     const offset = (page - 1) * limit;
     const startDate = searchParams.get('start_date');
     const endDate = searchParams.get('end_date');
     const userId = searchParams.get('user_id');
 
-    let where = "WHERE s.status = 'completed'";
+    let where = "WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)";
     const params = [];
 
     if (startDate) {
@@ -245,7 +153,7 @@ export async function posRoutes(request, env, path, db) {
     }
     if (userId) {
       where += ' AND s.user_id = ?';
-      params.push(parseInt(userId));
+      params.push(parseInt(userId, 10));
     }
 
     const countRow = await first(db, `SELECT COUNT(*) as total FROM sales s ${where}`, params);
@@ -267,22 +175,18 @@ export async function posRoutes(request, env, path, db) {
   }
 
   if (method === 'GET' && segment === 'today-summary') {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
     const today = new Date().toISOString().split('T')[0];
 
     const totalSales = await first(
       db,
       `SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total, COALESCE(SUM(discount_amount), 0) as discounts, COALESCE(SUM(vat_amount), 0) as taxes
-       FROM sales WHERE status = 'completed' AND DATE(created_at) = ?`,
+       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) = ?`,
       [today]
     );
     const paymentBreakdown = await all(
       db,
-      `SELECT payment_method, COUNT(*) as count, SUM(amount_paid) as total
-       FROM sales WHERE status = 'completed' AND DATE(created_at) = ?
+      `SELECT payment_method, COUNT(*) as count, SUM(total_amount) as total
+       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) = ?
        GROUP BY payment_method`,
       [today]
     );
@@ -291,25 +195,24 @@ export async function posRoutes(request, env, path, db) {
       `SELECT COALESCE(SUM(si.quantity), 0) as count
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
-       WHERE s.status = 'completed' AND DATE(s.created_at) = ?`,
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(s.created_at) = ?`,
       [today]
     );
 
     return json({
       date: today,
-      total_sales: totalSales.count,
-      total_revenue: totalSales.total,
-      total_discounts: totalSales.discounts,
-      total_taxes: totalSales.taxes,
-      items_sold: itemsSold.count,
+      total_sales: totalSales?.count || 0,
+      total_revenue: totalSales?.total || 0,
+      total_discounts: totalSales?.discounts || 0,
+      total_taxes: totalSales?.taxes || 0,
+      items_sold: itemsSold?.count || 0,
       payment_methods: paymentBreakdown,
     });
   }
 
   if (method === 'GET' && segment === 'profit') {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
+    if (!['admin', 'manager', 'pharmacist'].includes(authUser.role)) {
+      return json({ error: 'Insufficient permissions' }, 403);
     }
     const startDate = searchParams.get('start_date') || new Date().toISOString().split('T')[0];
     const endDate = searchParams.get('end_date') || startDate;
@@ -317,48 +220,43 @@ export async function posRoutes(request, env, path, db) {
     const revenue = await first(
       db,
       `SELECT COALESCE(SUM(total_amount), 0) as total
-       FROM sales WHERE status = 'completed' AND DATE(created_at) BETWEEN ? AND ?`,
+       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?`,
       [startDate, endDate]
     );
     const cost = await first(
       db,
-      `SELECT COALESCE(SUM(si.subtotal), 0) as total
+      `SELECT COALESCE(SUM(b.purchase_price * si.quantity), 0) as total
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
        JOIN batches b ON b.id = si.batch_id
-       WHERE s.status = 'completed' AND DATE(s.created_at) BETWEEN ? AND ?`,
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(s.created_at) BETWEEN ? AND ?`,
       [startDate, endDate]
     );
 
-    const profit = revenue.total - cost.total;
+    const revTotal = revenue?.total || 0;
+    const costTotal = cost?.total || 0;
+    const profit = round2(revTotal - costTotal);
 
     return json({
       start_date: startDate,
       end_date: endDate,
-      revenue: revenue.total,
-      cost: cost.total,
-      profit: profit,
-      margin: revenue.total > 0 ? (profit / revenue.total * 100).toFixed(2) : 0,
+      revenue: revTotal,
+      cost: costTotal,
+      profit,
+      margin: revTotal > 0 ? ((profit / revTotal) * 100).toFixed(2) : '0.00',
     });
   }
 
   if (method === 'POST' && segment === 'void') {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-
-    const id = parts[1] ? parseInt(parts[1]) : null;
-    if (!id) {
-      return json({ error: 'Sale ID is required' }, 400);
-    }
+    const id = parts[1] ? parseInt(parts[1], 10) : null;
+    if (!id) return json({ error: 'Sale ID is required' }, 400);
 
     const sale = await first(db, 'SELECT * FROM sales WHERE id = ?', [id]);
-    if (!sale) {
-      return json({ error: 'Sale not found' }, 404);
-    }
-    if (sale.status === 'voided') {
-      return json({ error: 'Sale already voided' }, 400);
+    if (!sale) return json({ error: 'Sale not found' }, 404);
+    if (sale.status === 'voided') return json({ error: 'Sale already voided' }, 400);
+
+    if (!['admin', 'manager', 'pharmacist'].includes(authUser.role) && sale.user_id !== authUser.id) {
+      return json({ error: 'Insufficient permissions to void this sale' }, 403);
     }
 
     await run(db, "UPDATE sales SET status = 'voided' WHERE id = ?", [id]);
@@ -379,23 +277,17 @@ export async function posRoutes(request, env, path, db) {
     if (sale.customer_id && sale.loyalty_points_earned > 0) {
       await run(
         db,
-        'UPDATE customers SET loyalty_points = MAX(0, loyalty_points - ?) WHERE id = ?',
-        [sale.loyalty_points_earned, sale.customer_id]
+        'UPDATE customers SET loyalty_points = MAX(0, loyalty_points - ?), total_purchases = MAX(0, total_purchases - ?) WHERE id = ?',
+        [sale.loyalty_points_earned, sale.total_amount, sale.customer_id]
       );
     }
 
     return json({ message: 'Sale voided successfully' });
   }
 
-  if (method === 'GET' && segment && segment !== 'sales' && segment !== 'today-summary' && segment !== 'profit' && segment !== 'void') {
-    const authUser = await authenticate(request, env);
-    if (!authUser) {
-      return json({ error: 'Unauthorized' }, 401);
-    }
-    const id = parseInt(segment);
-    if (isNaN(id)) {
-      return json({ error: 'Invalid ID' }, 400);
-    }
+  if (method === 'GET' && segment && !['sales', 'today-summary', 'profit', 'void', 'shift', 'till-reconciliation'].includes(segment)) {
+    const id = parseInt(segment, 10);
+    if (isNaN(id)) return json({ error: 'Invalid ID' }, 400);
 
     const sale = await first(
       db,
@@ -406,15 +298,14 @@ export async function posRoutes(request, env, path, db) {
        WHERE s.id = ?`,
       [id]
     );
-    if (!sale) {
-      return json({ error: 'Sale not found' }, 404);
-    }
+    if (!sale) return json({ error: 'Sale not found' }, 404);
 
     const items = await all(
       db,
-      `SELECT si.*, m.brand_name
+      `SELECT si.*, m.brand_name, m.brand_name as medicine_name, m.generic_name, m.strength, b.batch_number
        FROM sale_items si
        JOIN medicines m ON m.id = si.medicine_id
+       LEFT JOIN batches b ON b.id = si.batch_id
        WHERE si.sale_id = ?`,
       [id]
     );

@@ -1,6 +1,6 @@
 import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react'
 import type { User } from '../types'
-import { get, post } from '../utils/api'
+import { get, post, setAuthToken, setOnUnauthorized } from '../utils/api'
 
 interface Notification {
   id: number
@@ -12,9 +12,18 @@ interface Notification {
   created_at: string
 }
 
+interface AuthConfig {
+  demo_mode: boolean
+  google_client_id: string | null
+  needs_setup: boolean
+}
+
 interface AuthContextType {
   user: User | null
   token: string | null
+  demoMode: boolean
+  googleClientId: string | null
+  needsSetup: boolean
   login: (token: string, user: User) => void
   logout: () => void
   updateUser: (user: User) => void
@@ -23,6 +32,7 @@ interface AuthContextType {
   setNotifications: (notifications: Notification[]) => void
   markNotificationRead: (id: number) => void
   refreshNotifications: () => Promise<void>
+  refreshConfig: () => Promise<void>
   isAuthenticated: boolean
   isLoading: boolean
   isLocked: boolean
@@ -33,27 +43,65 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(() => {
-    try {
-      const saved = localStorage.getItem('user')
-      return saved ? JSON.parse(saved) : null
-    } catch {
-      localStorage.removeItem('user')
-      return null
-    }
-  })
-  const [token, setToken] = useState<string | null>(() => localStorage.getItem('token'))
+  const [user, setUser] = useState<User | null>(null)
+  const [token, setToken] = useState<string | null>(null)
+  const [demoMode, setDemoMode] = useState(false)
+  const [googleClientId, setGoogleClientId] = useState<string | null>(null)
+  const [needsSetup, setNeedsSetup] = useState(false)
   const [notifications, setNotifications] = useState<Notification[]>([])
   const [isLoading, setIsLoading] = useState(true)
-  const [isLocked, setIsLocked] = useState<boolean>(() => {
-    return localStorage.getItem('station_locked') === 'true'
-  })
+  const [isLocked, setIsLocked] = useState(false)
+
+  const clearLegacyStorage = useCallback(() => {
+    try {
+      localStorage.removeItem('token')
+      localStorage.removeItem('user')
+      localStorage.removeItem('station_locked')
+      sessionStorage.removeItem('token')
+      sessionStorage.removeItem('user')
+      localStorage.removeItem('hauzral_held_sales')
+      localStorage.removeItem('hauzral_saved_username')
+    } catch {
+      // ignore storage errors
+    }
+  }, [])
+
+  const logout = useCallback(() => {
+    void post('/auth/logout', {}).catch(() => {})
+    setAuthToken(null)
+    clearLegacyStorage()
+    setToken(null)
+    setUser(null)
+    setIsLocked(false)
+    setNotifications([])
+  }, [clearLegacyStorage])
+
+  useEffect(() => {
+    setOnUnauthorized(() => {
+      setToken(null)
+      setUser(null)
+      setIsLocked(false)
+      setNotifications([])
+    })
+    return () => setOnUnauthorized(null)
+  }, [])
+
+  const fetchConfig = useCallback(async () => {
+    try {
+      const cfg = await get<AuthConfig>('/auth/config')
+      setDemoMode(!!cfg?.demo_mode)
+      setGoogleClientId(cfg?.google_client_id || null)
+      setNeedsSetup(!!cfg?.needs_setup)
+    } catch {
+      setDemoMode(false)
+      setGoogleClientId(null)
+      setNeedsSetup(false)
+    }
+  }, [])
 
   const fetchNotifications = useCallback(async () => {
-    const currentToken = localStorage.getItem('token')
-    if (!currentToken) return
     try {
-      const res = await get<any>('/notifications?limit=25')
+      const res = await get<{ notifications?: Notification[] }>('/notifications?limit=25')
       if (res && Array.isArray(res.notifications)) {
         setNotifications(res.notifications)
       }
@@ -63,72 +111,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
-    const savedToken = localStorage.getItem('token')
-    const savedUser = localStorage.getItem('user')
-    if (savedToken && savedUser) {
-      try {
-        setToken(savedToken)
-        setUser(JSON.parse(savedUser))
-        fetchNotifications()
-      } catch {
-        localStorage.removeItem('token')
-        localStorage.removeItem('user')
-      }
-    }
-    setIsLoading(false)
-  }, [fetchNotifications])
+    clearLegacyStorage()
+    fetchConfig().finally(() => setIsLoading(false))
+  }, [clearLegacyStorage, fetchConfig])
 
   const login = useCallback((newToken: string, newUser: User) => {
-    localStorage.setItem('token', newToken)
-    localStorage.setItem('user', JSON.stringify(newUser))
-    localStorage.removeItem('station_locked')
+    setAuthToken(newToken)
     setToken(newToken)
     setUser(newUser)
     setIsLocked(false)
     fetchNotifications()
   }, [fetchNotifications])
 
-  const logout = useCallback(() => {
-    localStorage.removeItem('token')
-    localStorage.removeItem('user')
-    localStorage.removeItem('station_locked')
-    setToken(null)
-    setUser(null)
-    setIsLocked(false)
-    setNotifications([])
-  }, [])
-
   const lockStation = useCallback(() => {
-    localStorage.setItem('station_locked', 'true')
     setIsLocked(true)
-  }, [])
+    void post('/auth/lock', {}).catch(() => logout())
+  }, [logout])
 
   const unlockStation = useCallback(async (passwordOrPin: string) => {
     if (!user) return { success: false, error: 'No active session' }
     try {
-      const isPinOnly = /^\d{4,6}$/.test(passwordOrPin.trim())
-      const res = await post<any>('/auth/unlock', {
+      const res = await post<{ token?: string; user?: User; error?: string }>('/auth/unlock', {
         user_id: user.id,
         password: passwordOrPin,
-        pin: isPinOnly ? passwordOrPin.trim() : undefined,
       })
       if (res && res.token && res.user) {
-        localStorage.setItem('token', res.token)
-        localStorage.setItem('user', JSON.stringify(res.user))
-        localStorage.removeItem('station_locked')
+        setAuthToken(res.token)
         setToken(res.token)
         setUser(res.user)
         setIsLocked(false)
         return { success: true }
       }
       return { success: false, error: res?.error || 'Invalid credentials' }
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to unlock station' }
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : 'Failed to unlock station' }
     }
   }, [user])
 
   const updateUser = useCallback((updatedUser: User) => {
-    localStorage.setItem('user', JSON.stringify(updatedUser))
     setUser(updatedUser)
   }, [])
 
@@ -145,6 +165,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       value={{
         user,
         token,
+        demoMode,
+        googleClientId,
+        needsSetup,
         login,
         logout,
         updateUser,
@@ -153,6 +176,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setNotifications,
         markNotificationRead,
         refreshNotifications: fetchNotifications,
+        refreshConfig: fetchConfig,
         isAuthenticated: !!token && !!user,
         isLoading,
         isLocked,

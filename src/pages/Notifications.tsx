@@ -109,7 +109,7 @@ export default function Notifications() {
 
   const handleMarkAsRead = async (id: number) => {
     try {
-      await put(`/api/notifications/${id}/read`)
+      await put(`/notifications/${id}/read`)
       markNotificationRead(id)
     } catch {
       toast.error('Failed to mark notification as read')
@@ -120,7 +120,7 @@ export default function Notifications() {
     const unread = notifications.filter((n) => !n.is_read)
     if (unread.length === 0) return
     try {
-      await Promise.all(unread.map((n) => put(`/api/notifications/${n.id}/read`)))
+      await Promise.all(unread.map((n) => put(`/notifications/${n.id}/read`)))
       unread.forEach((n) => markNotificationRead(n.id))
       toast.success('All notifications marked as read')
     } catch {

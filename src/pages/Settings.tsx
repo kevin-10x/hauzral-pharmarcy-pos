@@ -13,8 +13,9 @@ import {
   Phone,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { get, put } from '../utils/api'
+import { get, post, put } from '../utils/api'
 import { useAuth } from '../context/AuthContext'
+import DhaReadiness from '../components/DhaReadiness'
 
 type Tab = 'general' | 'financial' | 'inventory' | 'notifications' | 'compliance'
 
@@ -43,7 +44,7 @@ const defaultSettings: SettingsData = {
   pharmacy_email: '',
   currency: 'KES',
   vat_rate: 16,
-  payment_methods: 'cash,mpesa,card,insurance,credit',
+  payment_methods: 'cash',
   low_stock_threshold: 10,
   expiry_alert_days: 90,
   email_notifications: true,
@@ -68,6 +69,15 @@ export default function Settings() {
   const [settings, setSettings] = useState<SettingsData>(defaultSettings)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [priceChanges, setPriceChanges] = useState<any[]>([])
+
+  useEffect(() => {
+    if (activeTab === 'compliance') {
+      get<any[]>('/medicines/price-changes?status=pending')
+        .then(setPriceChanges)
+        .catch(() => setPriceChanges([]))
+    }
+  }, [activeTab])
 
   useEffect(() => {
     const fetchSettings = async () => {
@@ -118,6 +128,16 @@ export default function Settings() {
 
   const updateSetting = <K extends keyof SettingsData>(key: K, value: SettingsData[K]) => {
     setSettings((prev) => ({ ...prev, [key]: value }))
+  }
+
+  const reviewPriceChange = async (id: number, action: 'approve' | 'reject') => {
+    try {
+      await post(`/medicines/price-changes/${id}`, { action })
+      setPriceChanges((items) => items.filter((item) => item.id !== id))
+      toast.success(`Price change ${action === 'approve' ? 'approved' : 'rejected'}`)
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to review price change')
+    }
   }
 
   if (user?.role !== 'admin') {
@@ -256,12 +276,13 @@ export default function Settings() {
               <div className="flex flex-wrap gap-3">
                 {['cash', 'mpesa', 'card', 'insurance', 'credit'].map((method) => {
                   const methods = settings.payment_methods.split(',').map((m) => m.trim())
-                  const checked = methods.includes(method)
+                  const checked = method === 'cash'
                   return (
                     <label key={method} className="flex items-center gap-2 cursor-pointer bg-gray-50 border border-gray-200 rounded-lg px-4 py-2.5 hover:bg-gray-100 transition-colors">
                       <input
                         type="checkbox"
                         checked={checked}
+                        disabled={true}
                         onChange={(e) => {
                           if (e.target.checked) {
                             updateSetting('payment_methods', [...methods, method].join(','))
@@ -348,6 +369,7 @@ export default function Settings() {
 
         {activeTab === 'compliance' && (
           <div className="space-y-6">
+            {user?.role==='admin'&&<DhaReadiness/>}
             <div className="bg-white rounded-xl border border-gray-200 p-6 space-y-5">
               <h3 className="text-lg font-semibold text-gray-900">KRA eTIMS Integration</h3>
               <div className="flex items-center justify-between p-4 bg-gray-50 rounded-lg">
@@ -390,6 +412,34 @@ export default function Settings() {
                       placeholder="https://etims.kra.go.ke/api"
                     />
                   </div>
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+              <div className="px-6 py-4 border-b border-gray-100">
+                <h3 className="text-lg font-semibold text-gray-900">Pending Price Changes</h3>
+              </div>
+              {priceChanges.length === 0 ? (
+                <p className="p-6 text-sm text-gray-500">No price changes awaiting approval.</p>
+              ) : (
+                <div className="divide-y divide-gray-100">
+                  {priceChanges.map((item) => (
+                    <div key={item.id} className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div>
+                        <p className="font-medium text-gray-900">{item.brand_name}</p>
+                        <p className="text-xs text-gray-500 mt-1">
+                          Selling: KSh {Number(item.old_selling_price).toFixed(2)} → KSh {Number(item.new_selling_price).toFixed(2)}
+                          {' · '}Purchase: KSh {Number(item.old_purchase_price).toFixed(2)} → KSh {Number(item.new_purchase_price).toFixed(2)}
+                        </p>
+                        {item.reason && <p className="text-xs text-gray-400 mt-1">{item.reason}</p>}
+                      </div>
+                      <div className="flex gap-2">
+                        <button onClick={() => reviewPriceChange(item.id, 'approve')} className="px-3 py-2 rounded-lg bg-emerald-600 text-white text-sm hover:bg-emerald-700">Approve</button>
+                        <button onClick={() => reviewPriceChange(item.id, 'reject')} className="px-3 py-2 rounded-lg border border-red-200 text-red-600 text-sm hover:bg-red-50">Reject</button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>

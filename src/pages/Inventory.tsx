@@ -1,9 +1,13 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Search, Plus, Edit2, Trash2, Eye, ChevronLeft, ChevronRight, X, Package, AlertTriangle, Clock, Filter, ArrowUpDown, TrendingDown, TrendingUp, RefreshCw } from 'lucide-react';
 import { get, post, put, del } from '../utils/api';
 import { useAuth } from '../context/AuthContext';
 import { Medicine, Batch, Supplier } from '../types';
 import toast from 'react-hot-toast';
+
+interface StockOption { id: number; name: string }
+interface AdjustableBatch { id: number; medicine_id: number; batch_number: string; quantity: number; expiry_date: string; status: string; branch_id: number; branch_name: string }
+interface InventoryReceipt { success: boolean; request_id: string; status: string; after_quantity: number; operation: string }
 
 interface Category {
   id: number;
@@ -32,6 +36,13 @@ type Tab = 'all' | 'low_stock' | 'expiring' | 'stock_management';
 
 const Inventory: React.FC = () => {
   const { user } = useAuth();
+
+  const canWriteStock = ['admin','manager','pharmacist'].includes(user?.role || '');
+  const pendingKey = 'hauzral_inventory_pending_v1:' + (user?.id || 'signed-out');
+  const [pendingRef,setPendingRef] = useState<string|null>(null);
+  const [checkingReceipt,setCheckingReceipt] = useState(false);
+  const inFlight = useRef(false);
+  useEffect(() => { try { setPendingRef(sessionStorage.getItem(pendingKey)); } catch { setPendingRef(null); } }, [pendingKey]);
 
   // Tab state
   const [activeTab, setActiveTab] = useState<Tab>('all');
@@ -68,21 +79,22 @@ const Inventory: React.FC = () => {
     purchase_price: '',
     selling_price: '',
     expiry_date: '',
-    supplier_id: '',
+    supplier_id: '', branch_id: '', external_receipt: '', physical_stock_received: false,
   });
-  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [suppliers, setSuppliers] = useState<StockOption[]>([]);
+  const [branches, setBranches] = useState<StockOption[]>([]);
   const [stockInSubmitting, setStockInSubmitting] = useState(false);
 
   // Stock Adjustment form
   const [adjSearch, setAdjSearch] = useState('');
   const [adjResults, setAdjResults] = useState<Medicine[]>([]);
   const [adjMedicine, setAdjMedicine] = useState<Medicine | null>(null);
-  const [adjBatches, setAdjBatches] = useState<Batch[]>([]);
+  const [adjBatches, setAdjBatches] = useState<AdjustableBatch[]>([]);
   const [adjSelectedBatch, setAdjSelectedBatch] = useState('');
   const [adjForm, setAdjForm] = useState({
     adjustment_type: 'add' as 'add' | 'remove',
     quantity: '',
-    reason: '',
+    reason: '', count_confirmed: false,
   });
   const [adjSubmitting, setAdjSubmitting] = useState(false);
 
@@ -169,12 +181,13 @@ const Inventory: React.FC = () => {
   // Fetch suppliers
   const fetchSuppliers = useCallback(async () => {
     try {
-      const res = await get<Supplier[]>('/suppliers');
-      setSuppliers(Array.isArray(res) ? res : (res as any).data || []);
+      if (!canWriteStock) return;
+      const res = await get<{branches: StockOption[]; suppliers: StockOption[]}>('/inventory/options');
+      setSuppliers(res.suppliers || []); setBranches(res.branches || []);
     } catch (err) {
       // silent
     }
-  }, []);
+  }, [canWriteStock]);
 
   // Fetch stock management list
   const fetchStockMedicines = useCallback(async () => {
@@ -220,7 +233,7 @@ const Inventory: React.FC = () => {
 
   // Stock In medicine search
   const handleStockInSearch = async (query: string) => {
-    setStockInSearch(query);
+    setStockInSearch(query); setStockInMedicine(null); setStockInForm(f=>({...f,physical_stock_received:false}));
     if (query.length < 2) {
       setStockInResults([]);
       return;
@@ -234,43 +247,74 @@ const Inventory: React.FC = () => {
     }
   };
 
-  // Stock In submit
+  // Reuse the same opaque operation reference after interruption or retry.
+  // A reference is cleared only after a server-confirmed journal receipt.
+  const startInventoryOperation = () => {
+    const stored = sessionStorage.getItem(pendingKey);
+    const id = stored || crypto.randomUUID();
+    sessionStorage.setItem(pendingKey,id);
+    setPendingRef(id);
+    return id;
+  };
+  const finishInventoryOperation = (receipt: InventoryReceipt, id: string) => {
+    if (!['recorded','abandoned'].includes(receipt?.status) || receipt.request_id !== id) throw new Error('No verified stock receipt returned.');
+    sessionStorage.removeItem(pendingKey);
+    setPendingRef(null);
+    setStockInMedicine(null); setStockInSearch(''); setStockInResults([]);
+    setStockInForm({batch_number:'',quantity:'',purchase_price:'',selling_price:'',expiry_date:'',supplier_id:'',branch_id:'',external_receipt:'',physical_stock_received:false});
+    setAdjMedicine(null); setAdjSearch(''); setAdjResults([]); setAdjBatches([]); setAdjSelectedBatch('');
+    setAdjForm({adjustment_type:'add',quantity:'',reason:'',count_confirmed:false});
+    fetchStockMedicines(); fetchMedicines(); fetchLowStock(); fetchExpiringSoon();
+    toast.success(receipt.status==='recorded' ? 'Stock operation verified. Batch quantity: '+receipt.after_quantity : 'Unrecorded reference safely cancelled. No stock was posted.');
+  };
+  const checkInventoryReceipt = async () => {
+    if (inFlight.current || !pendingRef) return;
+    inFlight.current=true; setCheckingReceipt(true);
+    try { finishInventoryOperation(await get<InventoryReceipt>('/inventory/receipt/'+encodeURIComponent(pendingRef)), pendingRef); }
+    catch(err:any) { toast.error(err?.message || 'Receipt not verified. Recheck or retry with the same reference.'); }
+    finally { inFlight.current=false; setCheckingReceipt(false); }
+  };
+
+  const abandonInventoryReceipt = async () => {
+    if (!pendingRef || inFlight.current || !window.confirm('Cancel this unresolved reference? If the operation was recorded, its receipt will be returned instead. An unrecorded reference is permanently blocked. Reconcile physical stock before starting a new operation.')) return;
+    inFlight.current=true; setCheckingReceipt(true);
+    try { finishInventoryOperation(await post<InventoryReceipt>('/inventory/receipt/'+encodeURIComponent(pendingRef)+'/abandon',{confirm_abandon:true}),pendingRef); }
+    catch(err:any) { toast.error(err?.message || 'Could not verify cancellation. Keep this reference.'); }
+    finally { inFlight.current=false; setCheckingReceipt(false); }
+  };
+
+  // Stock-in records an actual physical receipt, not a purchase or payment simulation.
   const handleStockInSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!stockInMedicine) {
-      toast.error('Please select a medicine');
-      return;
+    if (!canWriteStock || inFlight.current) return;
+    if (!stockInMedicine || !stockInForm.batch_number || !stockInForm.quantity || !stockInForm.expiry_date ||
+        !stockInForm.branch_id || !stockInForm.supplier_id || !stockInForm.external_receipt ||
+        stockInForm.purchase_price === '' || stockInForm.selling_price === '' || !stockInForm.physical_stock_received) {
+      toast.error('Enter actual delivery details and confirm physical receipt.'); return;
     }
-    if (!stockInForm.batch_number || !stockInForm.quantity || !stockInForm.expiry_date) {
-      toast.error('Please fill in all required fields');
-      return;
-    }
-    setStockInSubmitting(true);
+    inFlight.current=true; setStockInSubmitting(true);
     try {
-      await post('/inventory/stock-in', {
-        medicine_id: stockInMedicine.id,
-        batch_number: stockInForm.batch_number,
-        quantity: Number(stockInForm.quantity),
-        purchase_price: stockInForm.purchase_price ? Number(stockInForm.purchase_price) : undefined,
-        selling_price: stockInForm.selling_price ? Number(stockInForm.selling_price) : undefined,
-        expiry_date: stockInForm.expiry_date,
-        supplier_id: stockInForm.supplier_id ? Number(stockInForm.supplier_id) : undefined,
-      });
-      toast.success('Stock added successfully');
-      setStockInMedicine(null);
-      setStockInSearch('');
-      setStockInResults([]);
-      setStockInForm({ batch_number: '', quantity: '', purchase_price: '', selling_price: '', expiry_date: '', supplier_id: '' });
-    } catch (err: any) {
-      toast.error('Failed to add stock');
-    } finally {
-      setStockInSubmitting(false);
-    }
+      const id=startInventoryOperation();
+      finishInventoryOperation(await post<InventoryReceipt>('/inventory/stock-in', {
+        client_request_id:id,
+        medicine_id:stockInMedicine.id,
+        branch_id:Number(stockInForm.branch_id),
+        batch_number:stockInForm.batch_number,
+        quantity:Number(stockInForm.quantity),
+        purchase_price:Number(stockInForm.purchase_price),
+        selling_price:Number(stockInForm.selling_price),
+        expiry_date:stockInForm.expiry_date,
+        supplier_id:Number(stockInForm.supplier_id),
+        external_receipt:stockInForm.external_receipt,
+        physical_stock_received:true,
+      }),id);
+    } catch (err:any) { toast.error(err?.message || 'Could not verify stock receipt. Keep the operation reference.'); }
+    finally { inFlight.current=false; setStockInSubmitting(false); }
   };
 
   // Stock Adjustment medicine search
   const handleAdjSearch = async (query: string) => {
-    setAdjSearch(query);
+    setAdjSearch(query); setAdjMedicine(null); setAdjSelectedBatch(''); setAdjBatches([]); setAdjForm(f=>({...f,count_confirmed:false}));
     if (query.length < 2) {
       setAdjResults([]);
       return;
@@ -286,52 +330,41 @@ const Inventory: React.FC = () => {
   // Select medicine for adjustment - fetch batches
   const selectAdjMedicine = async (med: Medicine) => {
     setAdjMedicine(med);
+    setAdjSelectedBatch(''); setAdjBatches([]); setAdjForm(f=>({...f,count_confirmed:false}));
     setAdjSearch(med.name);
     setAdjResults([]);
     try {
-      const res = await get<any>(`/medicines/${med.id}/batches`);
-      setAdjBatches(Array.isArray(res) ? res : res?.batches || []);
+      const res = await get<AdjustableBatch[]>(`/inventory/adjustable-batches/${med.id}`);
+      setAdjBatches(Array.isArray(res) ? res : []);
     } catch (err) {
       toast.error('Failed to load batches');
     }
   };
 
-  // Stock Adjustment submit
+  // Count correction on one exact batch, with an optimistic expected-quantity check.
   const handleAdjSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adjMedicine || !adjSelectedBatch) {
-      toast.error('Please select a medicine and batch');
-      return;
+    if (!canWriteStock || inFlight.current) return;
+    const selected=adjBatches.find(b=>String(b.id)===adjSelectedBatch);
+    if (!adjMedicine || !selected || !adjForm.count_confirmed || !adjForm.quantity || Number(adjForm.quantity)<=0 || !adjForm.reason.trim()) {
+      toast.error('Select a batch, enter the counted correction and confirm the physical count.'); return;
     }
-    if (!adjForm.quantity || Number(adjForm.quantity) <= 0) {
-      toast.error('Please enter a valid quantity');
-      return;
-    }
-    if (!adjForm.reason.trim()) {
-      toast.error('Please enter a reason');
-      return;
-    }
-    setAdjSubmitting(true);
+    inFlight.current=true; setAdjSubmitting(true);
     try {
-      await post('/inventory/adjust', {
-        medicine_id: adjMedicine.id,
-        batch_id: Number(adjSelectedBatch),
-        adjustment_type: adjForm.adjustment_type,
-        quantity: Number(adjForm.quantity),
-        reason: adjForm.reason,
-      });
-      toast.success('Stock adjusted successfully');
-      setAdjMedicine(null);
-      setAdjSearch('');
-      setAdjResults([]);
-      setAdjBatches([]);
-      setAdjSelectedBatch('');
-      setAdjForm({ adjustment_type: 'add', quantity: '', reason: '' });
-    } catch (err: any) {
-      toast.error('Failed to adjust stock');
-    } finally {
-      setAdjSubmitting(false);
-    }
+      const id=startInventoryOperation();
+      finishInventoryOperation(await post<InventoryReceipt>('/inventory/adjust', {
+        client_request_id:id,
+        medicine_id:adjMedicine.id,
+        batch_id:selected.id,
+        branch_id:selected.branch_id,
+        expected_quantity:selected.quantity,
+        adjustment_type:adjForm.adjustment_type,
+        quantity:Number(adjForm.quantity),
+        reason:adjForm.reason,
+        count_confirmed:true,
+      }), id);
+    } catch(err:any) { toast.error(err?.message || 'Could not verify stock correction. Keep the operation reference.'); }
+    finally { inFlight.current=false; setAdjSubmitting(false); }
   };
 
   // View medicine detail
@@ -401,7 +434,7 @@ const Inventory: React.FC = () => {
       description: medicineForm.description,
       requires_prescription: medicineForm.requires_prescription,
       prescription_required: medicineForm.requires_prescription ? 1 : 0,
-      initial_stock: 50,
+      initial_stock: 0,
     };
     try {
       if (editingMedicine) {
@@ -472,7 +505,13 @@ const Inventory: React.FC = () => {
       {/* Header */}
       <div className="mb-6">
         <h1 className="text-2xl font-bold text-gray-900">Inventory Management</h1>
-        <p className="text-sm text-gray-500 mt-1">Manage your pharmacy inventory, stock levels, and medicine catalog</p>
+        <p className="text-sm text-gray-500 mt-1">Manage actual pharmacy inventory. Catalog changes, controlled-stock changes and one-click simulated reorders remain unavailable.</p>
+        {!canWriteStock && <p className="mt-2 text-sm text-amber-800">Read-only inventory for your staff role.</p>}
+        {canWriteStock && pendingRef && <div className="mt-2 rounded border border-amber-300 p-3 text-sm text-amber-900">
+          <p>Unresolved operation: {pendingRef}. Verify it or retry the same physical receipt/count correction with the same reference; do not start a new operation.</p>
+          <button type="button" disabled={checkingReceipt||stockInSubmitting||adjSubmitting} onClick={checkInventoryReceipt} className="mt-2 underline">Check recorded operation</button>
+          <button type="button" disabled={checkingReceipt||stockInSubmitting||adjSubmitting} onClick={abandonInventoryReceipt} className="ml-4 mt-2 underline">Cancel only if unrecorded</button>
+        </div>}
       </div>
 
       {/* Tabs */}
@@ -521,7 +560,7 @@ const Inventory: React.FC = () => {
               ))}
             </select>
             <button
-              onClick={openAddMedicine}
+              disabled title="Catalog creation requires review" onClick={openAddMedicine}
               className="flex items-center gap-2 px-4 py-2.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 text-sm font-medium whitespace-nowrap"
             >
               <Plus size={18} />
@@ -593,14 +632,14 @@ const Inventory: React.FC = () => {
                               <Eye size={16} />
                             </button>
                             <button
-                              onClick={() => openEditMedicine(med)}
+                              disabled onClick={() => openEditMedicine(med)}
                               className="p-1.5 text-gray-500 hover:text-yellow-600 hover:bg-yellow-50 rounded"
                               title="Edit"
                             >
                               <Edit2 size={16} />
                             </button>
                             <button
-                              onClick={() => deleteMedicine(med.id)}
+                              disabled onClick={() => deleteMedicine(med.id)}
                               className="p-1.5 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded"
                               title="Delete"
                             >
@@ -861,7 +900,7 @@ const Inventory: React.FC = () => {
           </div>
 
           {/* Stock In Form */}
-          {stockSubTab === 'stock_in' && (
+          {stockSubTab === 'stock_in' && canWriteStock && (
             <div className="bg-white rounded-lg shadow p-6">
               <h3 className="text-lg font-semibold text-gray-900 mb-4">Add Stock</h3>
               <form onSubmit={handleStockInSubmit} className="space-y-4">
@@ -887,7 +926,7 @@ const Inventory: React.FC = () => {
                               setStockInMedicine(med);
                               setStockInSearch(med.name);
                               setStockInResults([]);
-                              setStockInForm((f) => ({ ...f, selling_price: String(med.unit_price || '') }));
+                              setStockInForm((f) => ({ ...f, physical_stock_received:false, selling_price: String(med.unit_price || '') }));
                             }}
                             className="w-full px-4 py-3 text-left hover:bg-gray-50 border-b border-gray-100 last:border-0"
                           >
@@ -921,7 +960,7 @@ const Inventory: React.FC = () => {
                     <input
                       type="text"
                       value={stockInForm.batch_number}
-                      onChange={(e) => setStockInForm((f) => ({ ...f, batch_number: e.target.value }))}
+                      onChange={(e) => setStockInForm((f) => ({ ...f, physical_stock_received: false, batch_number: e.target.value }))}
                       className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
                       required
                     />
@@ -932,7 +971,7 @@ const Inventory: React.FC = () => {
                       type="number"
                       min="1"
                       value={stockInForm.quantity}
-                      onChange={(e) => setStockInForm((f) => ({ ...f, quantity: e.target.value }))}
+                      onChange={(e) => setStockInForm((f) => ({ ...f, physical_stock_received:false, quantity: e.target.value }))}
                       className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
                       required
                     />
@@ -943,8 +982,8 @@ const Inventory: React.FC = () => {
                       type="number"
                       step="0.01"
                       min="0"
-                      value={stockInForm.purchase_price}
-                      onChange={(e) => setStockInForm((f) => ({ ...f, purchase_price: e.target.value }))}
+                      required value={stockInForm.purchase_price}
+                      onChange={(e) => setStockInForm((f) => ({ ...f, physical_stock_received:false, purchase_price: e.target.value }))}
                       className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
                     />
                   </div>
@@ -954,8 +993,8 @@ const Inventory: React.FC = () => {
                       type="number"
                       step="0.01"
                       min="0"
-                      value={stockInForm.selling_price}
-                      onChange={(e) => setStockInForm((f) => ({ ...f, selling_price: e.target.value }))}
+                      required value={stockInForm.selling_price}
+                      onChange={(e) => setStockInForm((f) => ({ ...f, physical_stock_received:false, selling_price: e.target.value }))}
                       className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
                     />
                   </div>
@@ -964,16 +1003,16 @@ const Inventory: React.FC = () => {
                     <input
                       type="date"
                       value={stockInForm.expiry_date}
-                      onChange={(e) => setStockInForm((f) => ({ ...f, expiry_date: e.target.value }))}
+                      onChange={(e) => setStockInForm((f) => ({ ...f, physical_stock_received:false, expiry_date: e.target.value }))}
                       className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
                       required
                     />
                   </div>
                   <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">Supplier</label>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">Supplier *</label>
                     <select
-                      value={stockInForm.supplier_id}
-                      onChange={(e) => setStockInForm((f) => ({ ...f, supplier_id: e.target.value }))}
+                      required value={stockInForm.supplier_id}
+                      onChange={(e) => setStockInForm((f) => ({ ...f, physical_stock_received:false, supplier_id: e.target.value }))}
                       className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
                     >
                       <option value="">Select Supplier</option>
@@ -981,13 +1020,22 @@ const Inventory: React.FC = () => {
                         <option key={s.id} value={s.id}>{s.name}</option>
                       ))}
                     </select>
+                  </div><div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">Branch *</label>
+                    <select required value={stockInForm.branch_id} onChange={e=>setStockInForm(f=>({...f,branch_id:e.target.value,physical_stock_received:false}))} className="w-full px-3 py-2.5 border rounded-lg text-sm">
+                      <option value="">Select Receiving Branch</option>{branches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">Supplier Delivery Document / Invoice Reference *</label>
+                    <input required maxLength={120} value={stockInForm.external_receipt} onChange={e=>setStockInForm(f=>({...f,external_receipt:e.target.value,physical_stock_received:false}))} className="w-full px-3 py-2.5 border rounded-lg text-sm" />
                   </div>
                 </div>
-
+                <label className="flex items-center gap-2 text-sm"><input type="checkbox" required checked={stockInForm.physical_stock_received} onChange={e=>setStockInForm(f=>({...f,physical_stock_received:e.target.checked}))} /> I confirm these units were physically delivered, checked and accepted; this records stock only, not a supplier payment.</label>
                 <div className="flex justify-end">
                   <button
                     type="submit"
-                    disabled={stockInSubmitting || !stockInMedicine}
+                    disabled={stockInSubmitting || adjSubmitting || checkingReceipt || !stockInMedicine || !stockInForm.physical_stock_received}
                     className="px-6 py-2.5 bg-green-600 text-white rounded-lg hover:bg-green-700 text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {stockInSubmitting ? 'Adding...' : 'Add Stock'}
@@ -998,7 +1046,7 @@ const Inventory: React.FC = () => {
           )}
 
           {/* Stock Adjustment Form */}
-          {stockSubTab === 'adjustment' && (
+          {stockSubTab === 'adjustment' && canWriteStock && (
             <div className="bg-white rounded-lg shadow p-6">
               <h3 className="text-lg font-semibold text-gray-900 mb-4">Stock Adjustment</h3>
               <form onSubmit={handleAdjSubmit} className="space-y-4">
@@ -1057,14 +1105,14 @@ const Inventory: React.FC = () => {
                     <label className="block text-sm font-medium text-gray-700 mb-1">Select Batch *</label>
                     <select
                       value={adjSelectedBatch}
-                      onChange={(e) => setAdjSelectedBatch(e.target.value)}
+                      onChange={(e) => {setAdjSelectedBatch(e.target.value);setAdjForm(f=>({...f,count_confirmed:false}));}}
                       className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
                       disabled={!adjMedicine}
                     >
                       <option value="">Select Batch</option>
                       {adjBatches.map((b) => (
                         <option key={b.id} value={b.id}>
-                          {b.batch_number} - Qty: {b.quantity} - Exp: {new Date(b.expiry_date).toLocaleDateString('en-KE')}
+                          {b.branch_name} / {b.batch_number} - Qty: {b.quantity} - Exp: {new Date(b.expiry_date).toLocaleDateString('en-KE')}
                         </option>
                       ))}
                     </select>
@@ -1074,7 +1122,7 @@ const Inventory: React.FC = () => {
                     <div className="flex gap-2">
                       <button
                         type="button"
-                        onClick={() => setAdjForm((f) => ({ ...f, adjustment_type: 'add' }))}
+                        onClick={() => setAdjForm((f) => ({ ...f, count_confirmed:false, adjustment_type: 'add' }))}
                         className={`flex-1 py-2.5 rounded-lg text-sm font-medium border transition-colors ${
                           adjForm.adjustment_type === 'add'
                             ? 'bg-green-600 text-white border-green-600'
@@ -1086,7 +1134,7 @@ const Inventory: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setAdjForm((f) => ({ ...f, adjustment_type: 'remove' }))}
+                        onClick={() => setAdjForm((f) => ({ ...f, count_confirmed:false, adjustment_type: 'remove' }))}
                         className={`flex-1 py-2.5 rounded-lg text-sm font-medium border transition-colors ${
                           adjForm.adjustment_type === 'remove'
                             ? 'bg-red-600 text-white border-red-600'
@@ -1104,7 +1152,7 @@ const Inventory: React.FC = () => {
                       type="number"
                       min="1"
                       value={adjForm.quantity}
-                      onChange={(e) => setAdjForm((f) => ({ ...f, quantity: e.target.value }))}
+                      onChange={(e) => setAdjForm((f) => ({ ...f, count_confirmed:false, quantity: e.target.value }))}
                       className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
                       required
                     />
@@ -1116,17 +1164,18 @@ const Inventory: React.FC = () => {
                   <input
                     type="text"
                     value={adjForm.reason}
-                    onChange={(e) => setAdjForm((f) => ({ ...f, reason: e.target.value }))}
+                    onChange={(e) => setAdjForm((f) => ({ ...f, count_confirmed:false, reason: e.target.value }))}
                     placeholder="e.g., Damaged goods, Expired, Count correction..."
                     className="w-full px-3 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
                     required
                   />
                 </div>
 
+                <label className="flex items-center gap-2 text-sm"><input type="checkbox" required checked={adjForm.count_confirmed} onChange={e=>setAdjForm(f=>({...f,count_confirmed:e.target.checked}))} /> I physically counted this exact branch and batch and confirm the correction.</label>
                 <div className="flex justify-end">
                   <button
                     type="submit"
-                    disabled={adjSubmitting || !adjMedicine || !adjSelectedBatch}
+                    disabled={adjSubmitting || stockInSubmitting || checkingReceipt || !adjMedicine || !adjSelectedBatch || !adjForm.count_confirmed}
                     className="px-6 py-2.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {adjSubmitting ? 'Adjusting...' : 'Apply Adjustment'}
@@ -1461,7 +1510,7 @@ const Inventory: React.FC = () => {
                 {/* Actions */}
                 <div className="flex justify-end gap-3 pt-4 border-t border-gray-200">
                   <button
-                    onClick={() => {
+                    disabled title="Catalog editing requires review" onClick={() => {
                       setShowDetailModal(false);
                       openEditMedicine(detailMedicine);
                     }}
@@ -1471,9 +1520,10 @@ const Inventory: React.FC = () => {
                     Edit
                   </button>
                   <button
-                    onClick={() => {
+                    disabled={!canWriteStock} onClick={() => {
                       setShowDetailModal(false);
                       setStockInMedicine(detailMedicine);
+                      setStockInForm(f=>({...f,physical_stock_received:false}));
                       setStockInSearch(detailMedicine.name);
                       setStockSubTab('stock_in');
                       setActiveTab('stock_management');

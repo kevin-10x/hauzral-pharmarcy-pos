@@ -25,45 +25,120 @@ async function findMedicineInfo(name) {
 }
 
 function getAiClient(env) {
-  try {
-    const apiKey = env?.GEMINI_API_KEY || (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : undefined);
-    if (!apiKey) {
-      return null;
-    }
-    return new GoogleGenAI({ apiKey });
-  } catch (err) {
-    console.warn('Gemini client initialization warning:', err.message);
-    return null;
+  const apiKey = env?.GEMINI_API_KEY || (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : undefined);
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function runLocalInteractionChecks(drugNames) {
+  const lowerDrugs = drugNames.map((d) => d.toLowerCase());
+  const alerts = [];
+
+  const nsaids = ['diclofenac', 'ibuprofen', 'naproxen', 'mefenamic', 'meloxicam', 'ketoprofen', 'celecoxib', 'piroxicam', 'aspirin'];
+  const anticoagulants = ['warfarin', 'heparin', 'rivaroxaban', 'apixaban', 'enoxaparin'];
+  const aceArb = ['lisinopril', 'enalapril', 'captopril', 'losartan', 'telmisartan', 'valsartan'];
+  const kSparing = ['spironolactone', 'amiloride', 'triamterene'];
+  const macrolides = ['clarithromycin', 'erythromycin', 'azithromycin'];
+  const statins = ['simvastatin', 'atorvastatin', 'rosuvastatin'];
+
+  const matchedNsaids = drugNames.filter((_, i) => nsaids.some((k) => lowerDrugs[i].includes(k)));
+  const matchedAnticoag = drugNames.filter((_, i) => anticoagulants.some((k) => lowerDrugs[i].includes(k)));
+  const matchedAce = drugNames.filter((_, i) => aceArb.some((k) => lowerDrugs[i].includes(k)));
+  const matchedK = drugNames.filter((_, i) => kSparing.some((k) => lowerDrugs[i].includes(k)));
+  const matchedMacrolide = drugNames.filter((_, i) => macrolides.some((k) => lowerDrugs[i].includes(k)));
+  const matchedStatin = drugNames.filter((_, i) => statins.some((k) => lowerDrugs[i].includes(k)));
+
+  if (matchedNsaids.length > 0 && matchedAnticoag.length > 0) {
+    alerts.push({
+      severity: 'severe',
+      drugs: [...matchedNsaids, ...matchedAnticoag],
+      description: 'Combining an NSAID with an anticoagulant significantly increases major gastrointestinal and systemic bleeding risk.',
+      recommendation: 'Consult the prescriber immediately. Consider Paracetamol for pain/fever where appropriate.',
+    });
   }
+
+  if (matchedNsaids.length > 1) {
+    alerts.push({
+      severity: 'moderate',
+      drugs: matchedNsaids,
+      description: 'Duplicate NSAID therapy does not improve pain relief and increases ulcer and kidney toxicity risk.',
+      recommendation: 'Dispense a single NSAID unless specifically authorized by the prescriber.',
+    });
+  }
+
+  if (matchedAce.length > 0 && matchedK.length > 0) {
+    alerts.push({
+      severity: 'moderate',
+      drugs: [...matchedAce, ...matchedK],
+      description: 'Concomitant use may cause dangerous elevation in blood potassium levels (hyperkalemia).',
+      recommendation: 'Advise patient to monitor serum electrolytes and confirm prescriber approval.',
+    });
+  }
+
+  if (matchedMacrolide.length > 0 && matchedStatin.length > 0) {
+    alerts.push({
+      severity: 'moderate',
+      drugs: [...matchedMacrolide, ...matchedStatin],
+      description: 'Certain macrolides inhibit statin metabolism and increase risk of muscle injury (rhabdomyolysis).',
+      recommendation: 'Consider temporarily holding the statin or selecting an alternative antibiotic after prescriber review.',
+    });
+  }
+
+  if (lowerDrugs.some((d) => d.includes('ciprofloxacin')) && lowerDrugs.some((d) => d.includes('antacid') || d.includes('calcium') || d.includes('iron') || d.includes('zinc') || d.includes('magnesium'))) {
+    alerts.push({
+      severity: 'minor',
+      drugs: ['Ciprofloxacin', 'Mineral / Antacid'],
+      description: 'Multivalent cations reduce absorption of fluoroquinolone antibiotics.',
+      recommendation: 'Advise separating doses by at least 2 hours before or 6 hours after antacids/supplements.',
+    });
+  }
+
+  if (lowerDrugs.some((d) => d.includes('metronidazole')) && lowerDrugs.some((d) => d.includes('alcohol'))) {
+    alerts.push({
+      severity: 'severe',
+      drugs: ['Metronidazole', 'Alcohol'],
+      description: 'Severe disulfiram-like reaction (nausea, vomiting, flushing, tachycardia).',
+      recommendation: 'Avoid alcohol completely during treatment and for 48 hours after the final dose.',
+    });
+  }
+
+  return alerts;
 }
 
 export async function aiRoutes(request, env, path, db) {
-  const parts = path.split('/').filter(Boolean);
-  const method = request.method;
-  const segment = parts[0] || '';
-
   const authUser = await authenticate(request, env);
   if (!authUser) {
     return json({ error: 'Unauthorized' }, 401);
   }
 
-  // 1. CHAT ENDPOINT (Gemini AI + Fallback)
+  const parts = path.split('/').filter(Boolean);
+  const method = request.method;
+  const segment = parts[0] || '';
+
+  // 1. CHAT ENDPOINT (Gemini Interactions API)
   if (method === 'POST' && segment === 'chat') {
     const body = await request.json().catch(() => ({}));
     const { message } = body;
 
-    if (!message) {
+    if (!message || typeof message !== 'string' || !message.trim()) {
       return json({ error: 'Message is required' }, 400);
     }
 
+    const ai = getAiClient(env);
+    if (!ai) {
+      return json({
+        error: 'Gemini AI is not configured. Add GEMINI_API_KEY in Settings > Secrets to enable clinical chat responses.',
+      }, 503);
+    }
+
     try {
-      const ai = getAiClient(env);
-      if (ai) {
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: message,
-          config: {
-            systemInstruction: `You are Hauzral Clinical AI, an expert clinical pharmacy advisor for a licensed healthcare dispensary and retail pharmacy POS system.
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: message.trim(),
+        system_instruction: `You are Hauzral Clinical AI, an expert clinical pharmacy advisor for a licensed healthcare dispensary and retail pharmacy POS system.
 You assist pharmacists, pharmacy technicians, cashiers, and medical practitioners with:
 1. Drug-drug interactions and adverse event prevention.
 2. Dosage recommendations for pediatric, geriatric, and adult patients.
@@ -71,208 +146,212 @@ You assist pharmacists, pharmacy technicians, cashiers, and medical practitioner
 4. Patient counseling notes (administration timing, food interactions, common side effects).
 5. Fast POS operations, FEFO stock advice, and alternative generic brand substitutions.
 
-Keep answers concise, medically accurate, and organized with clear bullet points. When relevant, highlight caution banners with ⚠️ Warning or ℹ️ Tip.`,
-          },
-        });
+Keep answers concise, medically accurate, and organized with clear bullet points. When relevant, highlight caution banners with Warning or Tip labels.`,
+        store: false,
+      });
 
-        if (response && response.text) {
-          return json({
-            response: response.text,
-            type: 'ai_clinical',
-            source: 'gemini-2.5-flash',
-          });
-        }
+      const text = interaction.output_text?.trim();
+      if (!text) {
+        return json({ error: 'Empty response received from Gemini AI.' }, 502);
       }
+
+      return json({
+        response: text,
+        type: 'ai_clinical',
+        source: 'gemini-helium',
+      });
     } catch (aiErr) {
-      console.warn('Gemini generateContent error, falling back to local clinical knowledge base:', aiErr.message);
+      console.error('Gemini chat error:', aiErr.message);
+      return json({
+        error: aiErr.message || 'Failed to get response from Gemini AI.',
+      }, 502);
     }
-
-    // Local fallback for offline/unconfigured environments
-    const lowerMsg = message.toLowerCase();
-    let responseText = '';
-    let responseType = 'general';
-
-    if (lowerMsg.includes('stock') || lowerMsg.includes('inventory')) {
-      responseText = `**Stock & Inventory Optimization Advice:**\n\n- **FEFO Discipline:** Always dispense batches with earliest expiry first to minimize expired stock write-offs.\n- **Buffer Stock:** Maintain at least 14 days of average daily sales on fast-movers like Paracetamol, Amoxicillin, and Metformin.\n- **Reorder Frequency:** Set automated low-stock notifications at 15–20 units for oral tablets and 10 units for injectables/syrups.`;
-      responseType = 'inventory';
-    } else if (lowerMsg.includes('interaction') || lowerMsg.includes('contraindication')) {
-      responseText = `**Clinical Drug Interaction Rules:**\n\n- **NSAIDs + Anticoagulants (e.g. Diclofenac + Warfarin):** High gastrointestinal bleeding risk. Avoid combination or co-prescribe PPI.\n- **ACE Inhibitors + Potassium-Sparing Diuretics:** Risk of severe hyperkalemia; monitor serum electrolytes.\n- **Metronidazole + Alcohol:** Severe disulfiram-like reaction (nausea, tachycardia); advise patient to avoid alcohol during and 48 hours post-treatment.`;
-      responseType = 'interactions';
-    } else if (lowerMsg.includes('paracetamol') || lowerMsg.includes('panadol')) {
-      responseText = `**Paracetamol (Acetaminophen) Clinical Summary:**\n\n- **Adult Dosage:** 500mg–1000mg every 4–6 hours as needed; max 4000mg/24h.\n- **Pediatric Dosage:** 10–15mg/kg every 4–6 hours; max 60mg/kg/day.\n- **Hepatic Caution:** Reduce dose or avoid in severe hepatic impairment or chronic alcoholism.\n- **Available Kenyan Brands:** Panadol, Paracetamol Cosmos, Emzor, Medopharm.`;
-      responseType = 'drug_info';
-    } else {
-      responseText = `**Hauzral Clinical Assistant:**\n\nI can help you review:\n- Real-time drug-drug interactions and dosage verification\n- Generic substitutions for out-of-stock brands\n- Patient counseling instructions & precautions\n- Pharmacy Poisons Board (PPB) compliance & scheduled drug logging\n- Inventory reordering recommendations`;
-    }
-
-    return json({
-      response: responseText,
-      type: responseType,
-      source: 'clinical_knowledge_base',
-    });
   }
 
   // 2. REAL-TIME DRUG INTERACTION CHECKER FOR POS CART
   if (method === 'POST' && (segment === 'interactions' || segment === 'check-interactions')) {
     const body = await request.json().catch(() => ({}));
-    const { medicines } = body; // Array of medicine names or objects
+    const { medicines, customer_allergies } = body;
 
-    if (!medicines || !Array.isArray(medicines) || medicines.length < 2) {
-      return json({ has_interactions: false, interactions: [] });
+    if (!medicines || !Array.isArray(medicines) || medicines.length === 0) {
+      return json({ has_interactions: false, alerts: [], summary: 'Add medications to check interactions', source: 'local_rules' });
     }
 
-    const drugNames = medicines.map((m) => (typeof m === 'string' ? m : m.brand_name || m.generic_name || '')).filter(Boolean);
+    const drugNames = medicines
+      .map((m) => (typeof m === 'string' ? m : [m.brand_name || m.medicine_name, m.generic_name].filter(Boolean).join(' (' ) + (m.generic_name && (m.brand_name || m.medicine_name) ? ')' : '')))
+      .filter(Boolean);
 
-    try {
-      const ai = getAiClient(env);
-      if (ai) {
-        const prompt = `Assess these medications being purchased together in a pharmacy: ${drugNames.join(', ')}.
-Identify any moderate or severe drug-drug interactions, contraindications, or duplicate therapy.
-Respond in valid JSON format ONLY with this schema:
-{
-  "has_interactions": true or false,
-  "summary": "short summary sentence",
-  "alerts": [
-    {
-      "severity": "severe" | "moderate" | "minor",
-      "drugs": ["Drug A", "Drug B"],
-      "description": "clinical rationale",
-      "recommendation": "what the pharmacist should advise or check"
+    const localAlerts = runLocalInteractionChecks(drugNames);
+
+    // Check allergy keyword overlap
+    if (customer_allergies && typeof customer_allergies === 'string') {
+      const lowerAllergy = customer_allergies.toLowerCase();
+      const lowerDrugs = drugNames.map((d) => d.toLowerCase());
+      const penicillinGroup = ['amoxicillin', 'ampicillin', 'augmentin', 'cloxacillin', 'flucloxacillin', 'penicillin', 'amoxyclav'];
+      const sulfaGroup = ['septrin', 'sulfamethoxazole', 'cotrimoxazole', 'sulfadoxine', 'fansidar'];
+
+      if (lowerAllergy.includes('penicillin')) {
+        const hit = drugNames.filter((_, i) => penicillinGroup.some((p) => lowerDrugs[i].includes(p)));
+        if (hit.length > 0) {
+          localAlerts.unshift({
+            severity: 'severe',
+            drugs: hit,
+            description: `Patient has a documented Penicillin allergy matching ${hit.join(', ')}.`,
+            recommendation: 'Do NOT dispense without prescriber confirmation. Consider non-beta-lactam alternative.',
+          });
+        }
+      }
+      if (lowerAllergy.includes('sulfa')) {
+        const hit = drugNames.filter((_, i) => sulfaGroup.some((p) => lowerDrugs[i].includes(p)));
+        if (hit.length > 0) {
+          localAlerts.unshift({
+            severity: 'severe',
+            drugs: hit,
+            description: `Patient has a documented Sulfa allergy matching ${hit.join(', ')}.`,
+            recommendation: 'Do NOT dispense without prescriber confirmation.',
+          });
+        }
+      }
+      if (lowerAllergy.includes('aspirin') || lowerAllergy.includes('nsaid')) {
+        const hit = drugNames.filter((_, i) => ['aspirin', 'ibuprofen', 'diclofenac', 'naproxen'].some((p) => lowerDrugs[i].includes(p)));
+        if (hit.length > 0) {
+          localAlerts.unshift({
+            severity: 'severe',
+            drugs: hit,
+            description: `Patient has a documented Aspirin/NSAID allergy matching ${hit.join(', ')}.`,
+            recommendation: 'Avoid NSAIDs and consult the prescriber for a safe alternative such as Paracetamol.',
+          });
+        }
+      }
     }
-  ]
-}`;
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
+
+    const ai = getAiClient(env);
+    if (ai && drugNames.length >= 2) {
+      try {
+        const prompt = `Assess these medications being dispensed together in a retail pharmacy: ${drugNames.join(', ')}.${
+          customer_allergies ? ` Patient reported allergies: ${customer_allergies}.` : ''
+        }
+Identify any severe, moderate, or minor drug-drug interactions, allergy cross-reactivity, contraindications, or duplicate therapy.
+Respond with JSON matching the schema.`;
+
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: prompt,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                has_interactions: { type: 'boolean' },
+                summary: { type: 'string' },
+                alerts: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      severity: { type: 'string', description: 'One of severe, moderate, or minor' },
+                      drugs: { type: 'array', items: { type: 'string' } },
+                      description: { type: 'string' },
+                      recommendation: { type: 'string' },
+                    },
+                    required: ['severity', 'drugs', 'description', 'recommendation'],
+                  },
+                },
+              },
+              required: ['has_interactions', 'summary', 'alerts'],
+            },
           },
         });
 
-        if (response && response.text) {
-          const parsed = JSON.parse(response.text);
-          return json(parsed);
+        const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+        const combinedAlerts = [...localAlerts];
+        for (const aiAlert of parsed.alerts || []) {
+          const isDup = combinedAlerts.some(
+            (a) => a.description.toLowerCase().slice(0, 28) === (aiAlert.description || '').toLowerCase().slice(0, 28)
+          );
+          if (!isDup) combinedAlerts.push(aiAlert);
         }
+
+        return json({
+          has_interactions: combinedAlerts.length > 0,
+          summary: combinedAlerts.length > 0
+            ? (parsed.summary || `Identified ${combinedAlerts.length} potential clinical alert(s)`)
+            : 'No known major interactions detected',
+          alerts: combinedAlerts,
+          source: 'gemini-helium',
+        });
+      } catch (err) {
+        console.warn('Gemini interaction check error:', err.message);
+        return json({
+          has_interactions: localAlerts.length > 0,
+          summary: localAlerts.length > 0
+            ? `Identified ${localAlerts.length} potential alert(s) via clinical rule check`
+            : 'No known rule-based interactions detected',
+          alerts: localAlerts,
+          source: 'local_rules',
+          ai_error: err.message,
+        });
       }
-    } catch (err) {
-      console.warn('AI interaction check fallback:', err.message);
-    }
-
-    // Heuristic interaction checks (offline / unconfigured AI fallback)
-    const lowerDrugs = drugNames.map((d) => d.toLowerCase());
-    const alerts = [];
-
-    const matchesAny = (keywords) => lowerDrugs.some((d) => keywords.some((k) => d.includes(k)));
-    const countMatching = (keywords) => lowerDrugs.filter((d) => keywords.some((k) => d.includes(k))).length;
-
-    const nsaidKeys = ['diclofenac', 'ibuprofen', 'naproxen', 'mefenamic', 'meloxicam', 'celecoxib', 'aspirin'];
-    const anticoagKeys = ['warfarin', 'heparin', 'rivaroxaban', 'apixaban', 'clopidogrel'];
-    const aceKeys = ['lisinopril', 'enalapril', 'ramipril', 'captopril', 'perindopril'];
-    const kSparingKeys = ['spironolactone', 'amiloride', 'eplerenone', 'potassium'];
-    const quinoloneKeys = ['ciprofloxacin', 'levofloxacin', 'ofloxacin', 'moxifloxacin'];
-    const mineralAntacidKeys = ['antacid', 'magnesium', 'calcium', 'aluminium', 'aluminum', 'ferrous', 'iron', 'zinc'];
-
-    if (matchesAny(nsaidKeys) && matchesAny(anticoagKeys)) {
-      alerts.push({
-        severity: 'severe',
-        drugs: ['NSAID', 'Anticoagulant / Antiplatelet'],
-        description: 'Concomitant use significantly increases gastric mucosal irritation and major gastrointestinal bleeding risk.',
-        recommendation: 'Verify with the prescribing clinician. Consider Paracetamol for analgesia or gastroprotection (e.g., Omeprazole) if co-prescribed.',
-      });
-    }
-
-    if (countMatching(['diclofenac', 'ibuprofen', 'naproxen', 'meloxicam', 'mefenamic', 'celecoxib']) > 1) {
-      alerts.push({
-        severity: 'moderate',
-        drugs: ['Multiple NSAIDs'],
-        description: 'Duplicate NSAID therapy provides minimal extra pain relief while multiplying renal, cardiovascular, and GI ulcer risk.',
-        recommendation: 'Dispense a single NSAID agent only and review patient dosing history.',
-      });
-    }
-
-    if (matchesAny(aceKeys) && matchesAny(kSparingKeys)) {
-      alerts.push({
-        severity: 'severe',
-        drugs: ['ACE Inhibitor', 'Potassium-Sparing Agent'],
-        description: 'Combined therapy increases the risk of severe hyperkalemia and cardiac arrhythmia.',
-        recommendation: 'Confirm potassium monitoring with the prescriber before dispensing.',
-      });
-    }
-
-    if (matchesAny(quinoloneKeys) && matchesAny(mineralAntacidKeys)) {
-      alerts.push({
-        severity: 'moderate',
-        drugs: ['Fluoroquinolone', 'Antacid / Mineral Supplement'],
-        description: 'Multivalent cations bind to fluoroquinolones in the GI tract and sharply reduce antibiotic absorption.',
-        recommendation: 'Advise separating doses by at least 2 hours before or 4–6 hours after the antacid or supplement.',
-      });
-    }
-
-    if (matchesAny(['metronidazole', 'tinidazole']) && matchesAny(['alcohol', 'ethanol'])) {
-      alerts.push({
-        severity: 'severe',
-        drugs: ['Nitroimidazole', 'Alcohol'],
-        description: 'May trigger a severe disulfiram-like reaction (flushing, nausea, vomiting, tachycardia).',
-        recommendation: 'Counsel patient to strictly avoid alcohol during treatment and for 48 hours after finishing.',
-      });
-    }
-
-    if (matchesAny(['amoxicillin', 'ampicillin', 'co-amoxiclav', 'augmentin']) && matchesAny(['methotrexate'])) {
-      alerts.push({
-        severity: 'moderate',
-        drugs: ['Penicillin', 'Methotrexate'],
-        description: 'Penicillins can reduce renal clearance of methotrexate, increasing toxicity.',
-        recommendation: 'Alert the prescribing physician to monitor methotrexate levels or select an alternative antibiotic.',
-      });
     }
 
     return json({
-      has_interactions: alerts.length > 0,
-      summary: alerts.length > 0
-        ? `Identified ${alerts.length} potential medication interaction alert(s)`
-        : 'No known major interactions detected',
-      alerts,
-      source: 'clinical_rules',
+      has_interactions: localAlerts.length > 0,
+      summary: localAlerts.length > 0
+        ? `Identified ${localAlerts.length} potential alert(s) via clinical rule check`
+        : 'No known rule-based interactions detected',
+      alerts: localAlerts,
+      source: 'local_rules',
+      ai_note: !ai ? 'Add GEMINI_API_KEY in Settings > Secrets for expanded AI interaction screening.' : undefined,
     });
   }
 
   // 3. PATIENT COUNSELING SLIP GENERATOR
   if (method === 'POST' && segment === 'counseling') {
     const body = await request.json().catch(() => ({}));
-    const { medicine_name, dosage, patient_name } = body;
+    const { medicine_name, dosage, patient_name, medicines } = body;
+    const targetList = Array.isArray(medicines) && medicines.length > 0
+      ? medicines.join(', ')
+      : `${medicine_name || 'Medication'}${dosage ? ` (${dosage})` : ''}`;
 
-    try {
-      const ai = getAiClient(env);
-      if (ai && medicine_name) {
-        const prompt = `Generate friendly, clear patient counseling guidelines for dispensing ${medicine_name} (${dosage || 'standard dose'}) to patient ${patient_name || 'Patient'}.
-Include:
-1. When and how to take it (with food/water/time of day).
-2. Key precautions (driving, alcohol, sunlight).
-3. Common side effects and when to contact the doctor.
-Format in 3 short, easy-to-read bullet points.`;
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: prompt,
-        });
-        if (response && response.text) {
-          return json({ counseling: response.text });
-        }
-      }
-    } catch (e) {
-      console.warn('AI counseling generator fallback:', e.message);
+    const ai = getAiClient(env);
+    if (!ai) {
+      return json({
+        error: 'Gemini AI is not configured. Add GEMINI_API_KEY in Settings > Secrets to generate AI counseling slips.',
+      }, 503);
     }
 
-    return json({
-      counseling: `• Take ${medicine_name || 'medication'} exactly as prescribed. Complete the full course even if symptoms improve.\n• Take with plenty of water and food if stomach upset occurs.\n• Store in a cool, dry place away from direct sunlight and out of reach of children.`,
-    });
+    try {
+      const prompt = `Generate friendly, clear patient counseling notes for dispensing: ${targetList} to patient ${patient_name || 'Patient'}.
+Include:
+1. When and how to take it (with food/water/time of day).
+2. Key precautions (driving, alcohol, sunlight, drug interactions).
+3. Common side effects and when to seek medical advice.
+Format as concise, easy-to-read bullet points suitable for printing on a pharmacy slip.`;
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        store: false,
+      });
+
+      const counseling = interaction.output_text?.trim();
+      if (!counseling) {
+        return json({ error: 'Empty counseling slip returned from Gemini AI.' }, 502);
+      }
+
+      return json({ counseling, source: 'gemini-helium' });
+    } catch (e) {
+      console.error('AI counseling generator error:', e.message);
+      return json({ error: e.message || 'Failed to generate counseling slip.' }, 502);
+    }
   }
 
   // 4. DRUG INFO SEARCH
   if (method === 'GET' && segment === 'drug-info') {
     const name = parts[1];
-    if (!name) {
-      return json({ error: 'Drug name is required' }, 400);
-    }
+    if (!name) return json({ error: 'Drug name is required' }, 400);
     const decoded = decodeURIComponent(name);
     const matches = await findMedicineInfo(decoded);
     if (matches.length === 0) {

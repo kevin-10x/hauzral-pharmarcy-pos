@@ -1,6 +1,11 @@
 import { first, all, run, json, authenticate } from '../utils/d1.js';
 
 export async function reportRoutes(request, env, path, db) {
+  const authUser = await authenticate(request, env);
+  if (!authUser) {
+    return json({ error: 'Unauthorized' }, 401);
+  }
+
   const parts = path.split('/').filter(Boolean);
   const method = request.method;
   const segment = parts[0] || '';
@@ -11,38 +16,81 @@ export async function reportRoutes(request, env, path, db) {
     const today = new Date().toISOString().split('T')[0];
     const threshold = parseInt(searchParams.get('threshold')) || 20;
 
-    const todaySales = await first(
-      db,
-      `SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total
-       FROM sales WHERE status = 'completed' AND DATE(created_at) = ?`,
-      [today]
-    );
-    const totalSales = await first(
-      db,
-      `SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total
-       FROM sales WHERE status = 'completed'`
-    );
-    const totalCustomers = await first(db, 'SELECT COUNT(*) as count FROM customers WHERE is_active = 1');
-    const totalMedicines = await first(db, 'SELECT COUNT(*) as count FROM medicines WHERE is_active = 1');
-
-    // Accurate low stock query:
-    const lowStockMedicines = await all(
-      db,
-      `SELECT m.id, m.brand_name, m.generic_name, m.strength, m.dosage_form, m.unit,
-              m.default_selling_price as unit_price, m.purchase_price, m.barcode,
-              mc.name as category_name,
-              s.name as supplier_name, s.phone as supplier_phone, s.id as supplier_id,
-              COALESCE(SUM(b.quantity), 0) as total_stock
-       FROM medicines m
-       LEFT JOIN medicine_categories mc ON mc.id = m.category_id
-       LEFT JOIN suppliers s ON s.id = m.supplier_id
-       LEFT JOIN batches b ON b.medicine_id = m.id AND b.quantity > 0
-       WHERE m.is_active = 1
-       GROUP BY m.id
-       HAVING total_stock <= ?
-       ORDER BY total_stock ASC`,
-      [threshold]
-    );
+    const [
+      todaySales,
+      totalSales,
+      totalCustomers,
+      totalMedicines,
+      lowStockMedicines,
+      expiringBatches,
+      recentSales,
+      topMedicines,
+    ] = await Promise.all([
+      first(
+        db,
+        `SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total
+         FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) = ?`,
+        [today]
+      ),
+      first(
+        db,
+        `SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total
+         FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales)`
+      ),
+      first(db, 'SELECT COUNT(*) as count FROM customers WHERE is_active = 1'),
+      first(db, 'SELECT COUNT(*) as count FROM medicines WHERE is_active = 1'),
+      all(
+        db,
+        `SELECT m.id, m.brand_name, m.generic_name, m.strength, m.dosage_form, m.unit,
+                m.default_selling_price as unit_price, m.purchase_price, m.barcode,
+                mc.name as category_name,
+                s.name as supplier_name, s.phone as supplier_phone, s.id as supplier_id,
+                COALESCE(SUM(b.quantity), 0) as total_stock
+         FROM medicines m
+         LEFT JOIN medicine_categories mc ON mc.id = m.category_id
+         LEFT JOIN suppliers s ON s.id = m.supplier_id
+         LEFT JOIN batches b ON b.medicine_id = m.id AND b.quantity > 0
+         WHERE m.is_active = 1
+         GROUP BY m.id
+         HAVING total_stock <= ?
+         ORDER BY total_stock ASC`,
+        [threshold]
+      ),
+      all(
+        db,
+        `SELECT b.id, b.batch_number, b.quantity, b.expiry_date,
+                m.id as medicine_id, m.brand_name, m.generic_name, m.strength,
+                s.name as supplier_name,
+                CAST(julianday(b.expiry_date) - julianday('now') as INTEGER) as days_to_expiry
+         FROM batches b
+         JOIN medicines m ON m.id = b.medicine_id
+         LEFT JOIN suppliers s ON s.id = b.supplier_id
+         WHERE b.quantity > 0 AND m.is_active = 1
+         AND b.expiry_date <= date('now', '+90 days')
+         ORDER BY b.expiry_date ASC
+         LIMIT 10`
+      ),
+      all(
+        db,
+        `SELECT s.*, u.full_name as user_name
+         FROM sales s
+         LEFT JOIN users u ON u.id = s.user_id
+         WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)
+         ORDER BY s.created_at DESC
+         LIMIT 5`
+      ),
+      all(
+        db,
+        `SELECT m.brand_name, SUM(si.quantity) as total_sold, SUM(si.subtotal) as revenue
+         FROM sale_items si
+         JOIN medicines m ON m.id = si.medicine_id
+         JOIN sales s ON s.id = si.sale_id
+         WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)
+         GROUP BY m.id
+         ORDER BY total_sold DESC
+         LIMIT 5`
+      ),
+    ]);
 
     const outOfStockCount = lowStockMedicines.filter(m => m.total_stock <= 0).length;
     const criticalCount = lowStockMedicines.filter(m => m.total_stock > 0 && m.total_stock <= 5).length;
@@ -64,44 +112,7 @@ export async function reportRoutes(request, env, path, db) {
       };
     });
 
-    const expiringBatches = await all(
-      db,
-      `SELECT b.id, b.batch_number, b.quantity, b.expiry_date,
-              m.id as medicine_id, m.brand_name, m.generic_name, m.strength,
-              s.name as supplier_name,
-              CAST(julianday(b.expiry_date) - julianday('now') as INTEGER) as days_to_expiry
-       FROM batches b
-       JOIN medicines m ON m.id = b.medicine_id
-       LEFT JOIN suppliers s ON s.id = b.supplier_id
-       WHERE b.quantity > 0 AND m.is_active = 1
-       AND b.expiry_date <= date('now', '+90 days')
-       ORDER BY b.expiry_date ASC
-       LIMIT 10`
-    );
-
     const expiringSoonCount = expiringBatches.length;
-
-    const recentSales = await all(
-      db,
-      `SELECT s.*, u.full_name as user_name
-       FROM sales s
-       LEFT JOIN users u ON u.id = s.user_id
-       WHERE s.status = 'completed'
-       ORDER BY s.created_at DESC
-       LIMIT 5`
-    );
-
-    const topMedicines = await all(
-      db,
-      `SELECT m.brand_name, SUM(si.quantity) as total_sold, SUM(si.subtotal) as revenue
-       FROM sale_items si
-       JOIN medicines m ON m.id = si.medicine_id
-       JOIN sales s ON s.id = si.sale_id
-       WHERE s.status = 'completed'
-       GROUP BY m.id
-       ORDER BY total_sold DESC
-       LIMIT 5`
-    );
 
     return json({
       today: {
@@ -134,7 +145,7 @@ export async function reportRoutes(request, env, path, db) {
       db,
       `SELECT DATE(created_at) as date, COUNT(*) as count, SUM(total_amount) as revenue, SUM(discount_amount) as discounts
        FROM sales
-       WHERE status = 'completed' AND DATE(created_at) BETWEEN ? AND ?
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?
        GROUP BY DATE(created_at)
        ORDER BY date`,
       [startDate, endDate]
@@ -144,7 +155,7 @@ export async function reportRoutes(request, env, path, db) {
       db,
       `SELECT payment_method, COUNT(*) as count, SUM(amount_paid) as total
        FROM sales
-       WHERE status = 'completed' AND DATE(created_at) BETWEEN ? AND ?
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?
        GROUP BY payment_method`,
       [startDate, endDate]
     );
@@ -154,7 +165,7 @@ export async function reportRoutes(request, env, path, db) {
       `SELECT u.full_name, COUNT(*) as count, SUM(s.total_amount) as revenue
        FROM sales s
        JOIN users u ON u.id = s.user_id
-       WHERE s.status = 'completed' AND DATE(s.created_at) BETWEEN ? AND ?
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(s.created_at) BETWEEN ? AND ?
        GROUP BY s.user_id
        ORDER BY revenue DESC`,
       [startDate, endDate]
@@ -166,7 +177,7 @@ export async function reportRoutes(request, env, path, db) {
        FROM sale_items si
        JOIN medicines m ON m.id = si.medicine_id
        JOIN sales s ON s.id = si.sale_id
-       WHERE s.status = 'completed' AND DATE(s.created_at) BETWEEN ? AND ?
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(s.created_at) BETWEEN ? AND ?
        GROUP BY m.id
        ORDER BY revenue DESC
        LIMIT 10`,
@@ -234,7 +245,7 @@ export async function reportRoutes(request, env, path, db) {
     const revenue = await first(
       db,
       `SELECT COALESCE(SUM(total_amount), 0) as total
-       FROM sales WHERE status = 'completed' AND DATE(created_at) BETWEEN ? AND ?`,
+       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?`,
       [startDate, endDate]
     );
 
@@ -244,7 +255,7 @@ export async function reportRoutes(request, env, path, db) {
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
        JOIN batches b ON b.id = si.batch_id
-       WHERE s.status = 'completed' AND DATE(s.created_at) BETWEEN ? AND ?`,
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(s.created_at) BETWEEN ? AND ?`,
       [startDate, endDate]
     );
 
@@ -285,7 +296,7 @@ export async function reportRoutes(request, env, path, db) {
               SUM(amount_paid) as total_received,
               SUM(total_amount) as total_sales
        FROM sales
-       WHERE status = 'completed' AND DATE(created_at) BETWEEN ? AND ?
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?
        GROUP BY payment_method`,
       [startDate, endDate]
     );
@@ -293,7 +304,7 @@ export async function reportRoutes(request, env, path, db) {
     const total = await first(
       db,
       `SELECT COALESCE(SUM(amount_paid), 0) as total
-       FROM sales WHERE status = 'completed' AND DATE(created_at) BETWEEN ? AND ?`,
+       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?`,
       [startDate, endDate]
     );
 
@@ -302,6 +313,155 @@ export async function reportRoutes(request, env, path, db) {
       end_date: endDate,
       methods: summary,
       grand_total: total ? total.total : 0,
+    });
+  }
+
+  if (method === 'GET' && segment === 'profit-report') {
+    const startDate = searchParams.get('start_date') || new Date().toISOString().split('T')[0];
+    const endDate = searchParams.get('end_date') || startDate;
+    const branchId = searchParams.get('branch_id');
+    const branchClause = branchId ? ' AND s.branch_id = ?' : '';
+    const params = [startDate, endDate];
+    if (branchId) params.push(parseInt(branchId));
+
+    const byMedicine = await all(
+      db,
+      `SELECT m.id AS medicine_id, m.brand_name,
+              SUM(si.quantity) AS quantity_sold,
+              SUM(si.subtotal) AS revenue,
+              SUM(si.quantity * b.purchase_price) AS cost,
+              SUM(si.subtotal - (si.quantity * b.purchase_price)) AS profit
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       JOIN medicines m ON m.id = si.medicine_id
+       LEFT JOIN batches b ON b.id = si.batch_id
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)
+         AND DATE(s.created_at) BETWEEN ? AND ?${branchClause}
+       GROUP BY m.id
+       ORDER BY profit DESC`,
+      params
+    );
+    const byBatch = await all(
+      db,
+      `SELECT b.id AS batch_id, b.batch_number, m.brand_name,
+              SUM(si.quantity) AS quantity_sold,
+              SUM(si.subtotal) AS revenue,
+              SUM(si.quantity * b.purchase_price) AS cost,
+              SUM(si.subtotal - (si.quantity * b.purchase_price)) AS profit
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       JOIN batches b ON b.id = si.batch_id
+       JOIN medicines m ON m.id = si.medicine_id
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)
+         AND DATE(s.created_at) BETWEEN ? AND ?${branchClause}
+       GROUP BY b.id
+       ORDER BY profit DESC`,
+      params
+    );
+    return json({ start_date: startDate, end_date: endDate, by_medicine: byMedicine, by_batch: byBatch });
+  }
+
+  if (method === 'GET' && segment === 'purchase-recommendations') {
+    const branchId = searchParams.get('branch_id');
+    const threshold = parseInt(searchParams.get('threshold')) || 10;
+    const branchClause = branchId ? ' AND (b.branch_id = ? OR b.branch_id IS NULL)' : '';
+    const params = [];
+    if (branchId) params.push(parseInt(branchId));
+
+    const items = await all(
+      db,
+      `SELECT m.id, m.brand_name, m.barcode, m.purchase_price,
+              m.default_selling_price, m.reorder_level,
+              COALESCE(SUM(b.quantity), 0) AS current_stock,
+              COALESCE((
+                SELECT SUM(si.quantity) FROM sale_items si
+                JOIN sales s ON s.id = si.sale_id
+                WHERE si.medicine_id = m.id
+                  AND s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)
+                  AND s.created_at >= date('now', '-30 days')
+              ), 0) AS sold_last_30_days
+       FROM medicines m
+       LEFT JOIN batches b ON b.medicine_id = m.id AND b.quantity > 0${branchClause}
+       WHERE m.is_active = 1
+       GROUP BY m.id
+       HAVING current_stock <= CASE WHEN COALESCE(m.reorder_level, 0) > 0 THEN m.reorder_level ELSE ? END
+       ORDER BY current_stock ASC, sold_last_30_days DESC`,
+      branchId ? [parseInt(branchId), threshold] : [threshold]
+    );
+    const recommendations = items.map(item => {
+      const stock = Number(item.current_stock) || 0;
+      const targetStock = Math.max(Number(item.reorder_level) || threshold, Number(item.sold_last_30_days) || 0);
+      const suggestedQuantity = Math.max(0, targetStock - stock);
+      const unitCost = Number(item.purchase_price) || Number(item.default_selling_price) * 0.65;
+      return {
+        ...item,
+        target_stock: targetStock,
+        suggested_quantity: suggestedQuantity,
+        estimated_cost: suggestedQuantity * unitCost,
+        urgency: stock <= 0 ? 'out_of_stock' : stock <= 5 ? 'critical' : 'low',
+      };
+    });
+    return json(recommendations);
+  }
+
+  if (method === 'GET' && segment === 'export') {
+    const report = searchParams.get('report') || 'sales';
+    const startDate = searchParams.get('start_date');
+    const endDate = searchParams.get('end_date');
+    const branchId = searchParams.get('branch_id');
+    let rows = [];
+    let headers = [];
+    if (report === 'inventory') {
+      let sql = `SELECT b.branch_id, m.brand_name, b.batch_number, b.quantity,
+                        b.purchase_price, b.selling_price, b.expiry_date
+                 FROM batches b JOIN medicines m ON m.id = b.medicine_id
+                 WHERE b.quantity > 0`;
+      const params = [];
+      if (branchId) { sql += ' AND b.branch_id = ?'; params.push(parseInt(branchId)); }
+      sql += ' ORDER BY b.expiry_date';
+      rows = await all(db, sql, params);
+      headers = ['branch_id','brand_name','batch_number','quantity','purchase_price','selling_price','expiry_date'];
+    } else if (report === 'profit') {
+      let sql = `SELECT m.brand_name, SUM(si.quantity) quantity_sold,
+                        SUM(si.subtotal) revenue,
+                        SUM(si.quantity * b.purchase_price) cost,
+                        SUM(si.subtotal - si.quantity * b.purchase_price) profit
+                 FROM sale_items si JOIN sales s ON s.id=si.sale_id
+                 JOIN medicines m ON m.id=si.medicine_id LEFT JOIN batches b ON b.id=si.batch_id
+                 WHERE s.status='completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)`;
+      const params = [];
+      if (startDate) { sql += ' AND DATE(s.created_at)>=?'; params.push(startDate); }
+      if (endDate) { sql += ' AND DATE(s.created_at)<=?'; params.push(endDate); }
+      if (branchId) { sql += ' AND s.branch_id=?'; params.push(parseInt(branchId)); }
+      sql += ' GROUP BY m.id';
+      rows = await all(db, sql, params);
+      headers = ['brand_name','quantity_sold','revenue','cost','profit'];
+    } else {
+      let sql = `SELECT s.id, s.created_at, s.total_amount,
+                        s.payment_method, s.status, s.branch_id
+                 FROM sales s WHERE s.status='completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)`;
+      const params = [];
+      if (startDate) { sql += ' AND DATE(s.created_at)>=?'; params.push(startDate); }
+      if (endDate) { sql += ' AND DATE(s.created_at)<=?'; params.push(endDate); }
+      if (branchId) { sql += ' AND s.branch_id=?'; params.push(parseInt(branchId)); }
+      sql += ' ORDER BY s.created_at DESC';
+      rows = await all(db, sql, params);
+      headers = ['id','created_at','total_amount','payment_method','status','branch_id'];
+    }
+    const escape = value => {
+      const str = String(value ?? '');
+      const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const safeReportName = String(report || 'sales').replace(/[^a-z0-9_-]/gi, '');
+    const csv = [headers.join(','), ...rows.map(row => headers.map(h => escape(row[h])).join(','))].join('\n');
+    return new Response(csv, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${safeReportName}-report.csv"`,
+        'X-Content-Type-Options': 'nosniff',
+      }
     });
   }
 

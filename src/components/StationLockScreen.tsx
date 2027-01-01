@@ -14,7 +14,7 @@ export default function StationLockScreen() {
   const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!credential.trim()) {
-      setErrorMsg('Please enter your station password or PIN')
+      setErrorMsg('Please enter your station password or 4-6 digit PIN')
       return
     }
 
@@ -27,13 +27,13 @@ export default function StationLockScreen() {
       toast.success('Station unlocked! Ready for transactions.')
       setCredential('')
     } else {
-      setErrorMsg(result.error || 'Incorrect password or PIN. Try again.')
-      toast.error(result.error || 'Unlock failed: check credentials')
+      setErrorMsg(result.error || 'Incorrect password. Try again.')
+      toast.error('Unlock failed: check credentials')
     }
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md print:hidden">
+    <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md">
       <motion.div
         initial={{ scale: 0.92, opacity: 0 }}
         animate={{ scale: 1, opacity: 1 }}
@@ -60,7 +60,7 @@ export default function StationLockScreen() {
                 <span className="inline-block px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold capitalize">
                   {user?.role}
                 </span>
-                <span className="text-[10px] text-slate-400">&bull; Session Locked</span>
+                <span className="text-[10px] text-slate-400">&bull; Session Active</span>
               </div>
             </div>
           </div>
@@ -75,7 +75,7 @@ export default function StationLockScreen() {
           <form onSubmit={handleUnlock} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
-                Enter Password or Quick PIN
+                Enter Password
               </label>
               <div className="relative">
                 <input
@@ -87,7 +87,7 @@ export default function StationLockScreen() {
                     setErrorMsg('')
                   }}
                   className="block w-full pl-3.5 pr-10 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 text-sm tracking-wide"
-                  placeholder="Password or 4-digit PIN"
+                  placeholder="Password or 4-6 digit PIN"
                 />
                 <button
                   type="button"
