@@ -8,7 +8,7 @@ import {schemaStatements} from '../server/database/schema.js';
 import {hashPassword} from '../server/security/password.js';
 const fakeKey='sk_'+'live_'+'SYNTHETICFIXTURE'.repeat(3),hook='whsec_SYNTHETIC_NOT_REAL_1234567890',id='retail-workerd-fixture',origin='https://pharmacy.local.invalid',merchant='12345',key=randomBytes(32).toString('hex');
 const binding=createHmac('sha256',key).update(JSON.stringify(['retail-merchant-v1',id,merchant,fakeKey,hook])).digest('hex');
-const {outputFiles}=await build({entryPoints:['server/worker.js'],bundle:true,format:'esm',platform:'browser',target:'es2022',write:false});
+const {outputFiles}=await build({entryPoints:['server/worker.js'],bundle:true,external:['node:crypto'],format:'esm',platform:'browser',target:'es2022',write:false});
 const mock=`
 let one=null;
 export default {async fetch(req){

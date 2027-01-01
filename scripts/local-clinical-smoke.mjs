@@ -5,7 +5,7 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {schemaStatements} from '../server/database/schema.js';
 import {hashPassword} from '../server/security/password.js';
-const {outputFiles}=await build({entryPoints:['server/worker.js'],bundle:true,format:'esm',platform:'browser',target:'es2022',write:false});
+const {outputFiles}=await build({entryPoints:['server/worker.js'],bundle:true,external:['node:crypto'],format:'esm',platform:'browser',target:'es2022',write:false});
 const mf=new Miniflare(convertV4MiniflareOptions({host:'127.0.0.1',port:0,modules:true,script:outputFiles[0].text,compatibilityDate:'2025-01-01',compatibilityFlags:['nodejs_compat'],d1Databases:{DB:'00000000-0000-4000-8000-000000000003'},bindings:{PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_INSTALLATION_ID:'clinical-workerd',PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false',PHARMACY_CLINICAL_MODE:'pharmacist-verified-v1'}}));
 try{
  const db=await mf.getD1Database('DB');
