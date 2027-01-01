@@ -16,6 +16,19 @@ export async function posRoutes(request, env, path, db) {
     const body = await request.json().catch(() => ({}));
     const { items, customer_id, prescription_id, payment_method, discount_amount, notes, amount_paid, branch_id, loyalty_points_redeemed } = body;
 
+    // This repository has no verified retail M-Pesa provider integration.
+    // Reject before inventory lookups, sale/payment inserts or dispensing.
+    // No caller-provided paid status, reference or demo/live flag enables it.
+    if (typeof payment_method === 'string' && payment_method.trim().toLowerCase().replace(/[\s_-]/g, '') === 'mpesa') {
+      return json({
+        error: 'Retail M-Pesa is currently unavailable. No payment prompt was sent, no payment was confirmed and no sale was recorded. Check the provider separately before recording any payment.',
+        payment_status: 'unavailable',
+        provider_prompt_sent: false,
+        payment_confirmed: false,
+        sale_recorded: false,
+      }, 503);
+    }
+
     if (!items || !Array.isArray(items) || items.length === 0) {
       return json({ error: 'Items array is required' }, 400);
     }
@@ -120,7 +133,7 @@ export async function posRoutes(request, env, path, db) {
     exemptAmount = Math.round(exemptAmount * 100) / 100;
     const total = Math.round((subtotal - discountAmt + vat) * 100) / 100;
 
-    const methodNormalized = ['cash', 'mpesa', 'card', 'insurance'].includes(payment_method)
+    const methodNormalized = ['cash', 'card', 'insurance'].includes(payment_method)
       ? payment_method
       : 'cash';
 
@@ -154,10 +167,10 @@ export async function posRoutes(request, env, path, db) {
 
     const saleId = info.lastInsertRowid;
 
-    // Record payment
-    const paymentRef = (methodNormalized === 'mpesa')
-      ? ('MP' + Math.random().toString(36).substring(2, 9).toUpperCase())
-      : (methodNormalized === 'card' ? ('CARD-' + Math.floor(Math.random() * 89999 + 10000)) : ('CASH-' + saleId));
+    // Existing non-M-Pesa receipt flow; never fabricate an M-Pesa reference.
+    const paymentRef = methodNormalized === 'card'
+      ? ('CARD-' + Math.floor(Math.random() * 89999 + 10000))
+      : ('CASH-' + saleId);
 
     await run(
       db,

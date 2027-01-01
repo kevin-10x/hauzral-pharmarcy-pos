@@ -253,16 +253,20 @@ export default function Settings() {
             </div>
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-2">Accepted Payment Methods</label>
+              <p className="mb-2 text-xs text-amber-800">Retail M-Pesa cannot be enabled in settings until a verified retail provider integration is available. No prompt or payment confirmation is sent.</p>
               <div className="flex flex-wrap gap-3">
                 {['cash', 'mpesa', 'card', 'insurance', 'credit'].map((method) => {
                   const methods = settings.payment_methods.split(',').map((m) => m.trim())
-                  const checked = methods.includes(method)
+                  const mpesaUnavailable = method === 'mpesa'
+                  const checked = !mpesaUnavailable && methods.includes(method)
                   return (
                     <label key={method} className="flex items-center gap-2 cursor-pointer bg-gray-50 border border-gray-200 rounded-lg px-4 py-2.5 hover:bg-gray-100 transition-colors">
                       <input
                         type="checkbox"
                         checked={checked}
+                        disabled={mpesaUnavailable}
                         onChange={(e) => {
+                          if (mpesaUnavailable) return
                           if (e.target.checked) {
                             updateSetting('payment_methods', [...methods, method].join(','))
                           } else {
@@ -271,7 +275,7 @@ export default function Settings() {
                         }}
                         className="text-emerald-600 focus:ring-emerald-500 rounded"
                       />
-                      <span className="text-sm font-medium text-gray-700 capitalize">{method}</span>
+                      <span className="text-sm font-medium text-gray-700 capitalize">{method}{mpesaUnavailable ? " (unavailable)" : ""}</span>
                     </label>
                   )
                 })}

@@ -93,6 +93,7 @@ interface SaleResult {
 type PaymentMethod = 'cash' | 'mpesa' | 'card' | 'insurance' | 'credit';
 
 const HELD_SALES_KEY = 'hauzral_held_sales';
+const MPESA_UNAVAILABLE = 'Retail M-Pesa is currently unavailable. No STK/OTP prompt is sent and no payment is confirmed. No M-Pesa sale is recorded. The separate software-license test checkout is not for retail sales.';
 
 function loadHeldSales(): HeldSale[] {
   try {
@@ -659,6 +660,10 @@ const POS: React.FC = () => {
 
   // Complete sale (stores authoritative server totals so clearing cart never zeros the receipt)
   const completeSale = async () => {
+    if (paymentMethod === 'mpesa') {
+      toast.error(MPESA_UNAVAILABLE);
+      return;
+    }
     if (cartItems.length === 0) {
       toast.error('Cart is empty');
       return;
@@ -1610,8 +1615,11 @@ const POS: React.FC = () => {
                   <button
                     type="button"
                     key={key}
-                    onClick={() => setPaymentMethod(key)}
-                    className={`flex flex-col items-center gap-0.5 py-1.5 px-1 rounded-lg text-[10px] font-semibold transition-colors ${
+                    disabled={key === 'mpesa'}
+                    aria-describedby={key === 'mpesa' ? 'mpesa-unavailable' : undefined}
+                    title={key === 'mpesa' ? 'Retail M-Pesa unavailable; no payment prompt' : undefined}
+                    onClick={() => { if (key !== 'mpesa') setPaymentMethod(key); }}
+                    className={`flex flex-col items-center gap-0.5 py-1.5 px-1 rounded-lg text-[10px] font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                       paymentMethod === key
                         ? 'bg-emerald-100 text-emerald-800 border border-emerald-400'
                         : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
@@ -1619,9 +1627,11 @@ const POS: React.FC = () => {
                   >
                     <Icon size={15} />
                     {label}
+                    {key === 'mpesa' && <span className="text-[8px]">Unavailable</span>}
                   </button>
                 ))}
               </div>
+              <p id="mpesa-unavailable" role="status" className="rounded-lg bg-amber-50 border border-amber-200 p-2 text-xs text-amber-900">{MPESA_UNAVAILABLE}</p>
 
               {/* Cash Tendered */}
               {(paymentMethod === 'cash' || paymentMethod === 'credit') && (
@@ -1652,7 +1662,7 @@ const POS: React.FC = () => {
               <button
                 type="button"
                 onClick={completeSale}
-                disabled={processing || cartItems.length === 0}
+                disabled={processing || cartItems.length === 0 || paymentMethod === 'mpesa'}
                 className="w-full py-2.5 bg-emerald-600 text-white rounded-xl font-bold text-sm hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition-colors shadow-sm"
               >
                 {processing ? (

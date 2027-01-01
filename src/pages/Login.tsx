@@ -382,7 +382,7 @@ export default function Login() {
             Modern Dispensary POS & Healthcare Management
           </h2>
           <p className="text-slate-300 text-base leading-relaxed mb-8">
-            Complete pharmacy checkout with barcode scanning, M-Pesa & Cash handling, FEFO batch expiry alerts, prescription records, and Gemini AI drug interaction checks.
+            Complete pharmacy checkout with barcode scanning, cash handling (live retail M-Pesa unavailable), FEFO batch expiry alerts, prescription records, and Gemini AI drug interaction checks.
           </p>
 
           <div className="grid grid-cols-2 gap-4">
