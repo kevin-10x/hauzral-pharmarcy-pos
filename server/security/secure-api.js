@@ -1,6 +1,9 @@
 import { json } from '../utils/d1.js';
 import { config, ready, session, rawToken, authApi, VERIFIED_SESSION, rows, row } from './session.js';
 import { cashSale, cashReceipt } from './cash-sale.js';
+import { clinicalApi, clinicalEnabled } from './clinical.js';
+import { retailConfig, retailApi, retailWebhook } from './retail-payment.js';
+import { secureInventory } from './inventory.js';
 import { medicineRoutes } from '../routes/medicines.js';
 import { inventoryRoutes } from '../routes/inventory.js';
 import { posRoutes } from '../routes/pos.js';
@@ -15,7 +18,7 @@ const deny=()=>json({error:'Your role is not permitted to access this feature.'}
 const held=()=>json({error:'This workflow is held for transaction integrity and clinical review. No records were changed.'},503);
 function allowedRead(role,key,path){
   if(['medicines','inventory'].includes(key))return true;
-  if(key==='customers')return ['pharmacist','admin'].includes(role);
+  if(key==='customers')return role==='pharmacist';
   if(key==='prescriptions')return role==='pharmacist';
   if(key==='suppliers')return ['admin','manager'].includes(role);
   if(key==='reports')return ['admin','manager'].includes(role)&&['/dashboard','/sales-report','/inventory-report','/profit-report','/purchase-recommendations','/cash-summary','/export'].includes(path);
@@ -59,9 +62,13 @@ export async function secureApi(request,env){
     const key=parts[1],rest=parts.slice(2),path='/'+rest.join('/');
     const c=config(env);
     if(key==='health'&&parts.length===2&&request.method==='GET'){
-      const available=await ready(c);return secureResponse(json({status:available?'ok':'locked',data_access:available?'configured':'locked',deployment_model:'single-pharmacy',live_payments:false,clinical_writes:false},available?200:503));
+      const available=await ready(c);return secureResponse(json({status:available?'ok':'locked',data_access:available?'configured':'locked',deployment_model:'single-pharmacy',live_payments:available&&!!await retailConfig(c,env),clinical_writes:available&&env.PHARMACY_CLINICAL_MODE==='pharmacist-verified-v1'},available?200:503));
     }
     if(key==='auth'&&path==='/config'&&request.method==='GET')return secureResponse(json({demo_mode:false,google_client_id:null,needs_setup:false,medical_ai:false,retail_methods:['cash'],data_access:await ready(c)?'configured':'locked'}));
+    if(key==='retail'&&path==='/webhook'&&request.method==='POST'){
+      if(!await ready(c))return secureResponse(held());
+      return secureResponse(await retailWebhook(request,c,env));
+    }
     const publicAuth=key==='auth'&&request.method==='POST'&&['/login','/forgot-password'].includes(path);
     // Reject anonymous requests before reading any operational table.
     if(!publicAuth&&!rawToken(request))return secureResponse(json({error:'Sign in required.'},401));
@@ -70,6 +77,7 @@ export async function secureApi(request,env){
     if(key==='auth')return secureResponse(await authApi(request,c,path,s));
     if(!s)return secureResponse(json({error:'Session expired or revoked.'},401));
     if(s.locked)return secureResponse(json({error:'Station locked.'},423));
+    if(key==='retail')return secureResponse(await retailApi(request,c,env,s,path));
     if(key==='employees'){
       if(s.role!=='admin')return secureResponse(deny());
       if(request.method==='GET'&&path==='/')return secureResponse(await authApi(request,c,'/users',s));
@@ -80,6 +88,28 @@ export async function secureApi(request,env){
     if(key==='ai')return secureResponse(json({error:'Clinical AI is disabled until privacy and clinical validation are complete. Consult a qualified pharmacist.'},503));
     if(key==='pos'&&path==='/sale'&&request.method==='POST')return secureResponse(await cashSale(request,c,s));
     if(key==='pos'&&rest[0]==='receipt'&&rest.length===2&&request.method==='GET')return secureResponse(await cashReceipt(request,c,s,rest[1]));
+    if(key==='inventory'&&((request.method==='POST'&&(['/stock-in','/adjust','/quick-reorder'].includes(path)||path.endsWith('/abandon')))||(request.method==='GET'&&(path==='/options'||path.startsWith('/receipt/')||path.startsWith('/adjustable-batches/')))))return secureResponse(await secureInventory(request,c,s,path));
+    if(key==='pos'&&path==='/branches'&&request.method==='GET')return secureResponse(json(await rows(c.db,'SELECT id,name FROM branches WHERE is_active=1 ORDER BY name,id')));
+    if(key==='pos'&&path==='/catalog'&&request.method==='GET'){
+      const branch=Number(url.searchParams.get('branch_id'));
+      if(!Number.isSafeInteger(branch)||branch<=0||!await row(c.db,'SELECT id FROM branches WHERE id=? AND is_active=1',[branch]))return secureResponse(json({error:'Choose an active branch.'},400));
+      const category=Number(url.searchParams.get('category_id')||0),search=(url.searchParams.get('search')||'').slice(0,120);
+      const limit=Math.min(50,Math.max(1,parseInt(url.searchParams.get('limit')||'50')||50));
+      const term='%'+search+'%';
+      const medicines=await rows(c.db,`SELECT m.id,m.brand_name,m.generic_name,m.strength,m.dosage_form,m.barcode,m.category_id,m.unit,m.vat_rate,m.reorder_level,
+        m.prescription_required,m.controlled_drug,mc.name AS category_name,m.brand_name AS name,
+        COALESCE(b.quantity,0) AS total_stock,COALESCE(b.quantity,0) AS current_stock,
+        CASE WHEN b.selling_price>0 THEN b.selling_price ELSE m.default_selling_price END AS unit_price
+        FROM medicines m LEFT JOIN medicine_categories mc ON mc.id=m.category_id
+        LEFT JOIN batches b ON b.id=(SELECT z.id FROM batches z WHERE z.medicine_id=m.id AND z.branch_id=? AND z.status='active' AND z.quantity>0 AND z.expiry_date>=date('now') ORDER BY z.expiry_date,z.id LIMIT 1)
+        WHERE m.is_active=1 AND m.prescription_required=0 AND m.controlled_drug=0 AND (?=0 OR m.category_id=?)
+        AND (m.brand_name LIKE ? OR m.generic_name LIKE ? OR m.barcode LIKE ?) ORDER BY m.brand_name,m.id LIMIT ?`,
+        [branch,category,category,term,term,term,limit]);
+      return secureResponse(json({medicines}));
+    }
+    if(key==='prescriptions'&&(path==='/capability'||path.includes('/receipt/')||!['GET','HEAD'].includes(request.method))&&env.PHARMACY_CLINICAL_MODE==='pharmacist-verified-v1')return secureResponse(await clinicalApi(request,c,s,path,env));
+    if(['prescriptions','customers'].includes(key)&&!['GET','HEAD'].includes(request.method)&&env.PHARMACY_CLINICAL_MODE!=='pharmacist-verified-v1')return secureResponse(held());
+    if(['prescriptions','customers'].includes(key)&&!await clinicalEnabled(c,s,env))return secureResponse(deny());
     // Do not mount legacy mutation handlers in a real-data installation until transactional and role review is complete.
     if(!['GET','HEAD'].includes(request.method))return secureResponse(held());
     if(key==='notifications')return secureResponse(held());

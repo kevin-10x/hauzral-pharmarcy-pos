@@ -23,3 +23,5 @@ database_id = "19f3ca3b-9755-435f-87c9-54260d902f59"
 [vars]
 DEMO_MODE = "false"
 PHARMACY_MODE = "locked"
+PHARMACY_CLINICAL_MODE = "locked"
+PHARMACY_RETAIL_ENABLED = "false"

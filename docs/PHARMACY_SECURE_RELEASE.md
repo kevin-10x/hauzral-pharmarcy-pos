@@ -1,22 +1,24 @@
-# Pharmacy POS secure release candidate
+# Pharmacy POS secure production candidate
 
-This draft uses the latest AI Studio UI snapshot (source commit 810cb9d6b50de3164bd3bce8eab5c59cd7d96961). It is not approved for production or full clinical use.
+The UI was restored from the latest verified AI Studio source snapshot (810cb9d6b50de3164bd3bce8eab5c59cd7d96961). This release candidate supports separate database/Worker installations, not a shared multi-tenant database.
 
-## Implemented
-- Emerald navigation and updated POS UI, staff-only session authentication, explicit installation enrollment, role checks, session revocation/locking and login throttling.
-- A single pharmacy per database; no shared multi-tenant claims.
-- Atomic standalone OTC physical cash sales with server-derived FEFO, totals, stock and receipts, idempotent replay; historical simulated transactions are excluded from active cash reports.
-- No fabricated payment prompts, no automatic seed or self-enrollment, no external clinical AI or automatic clinical mutation.
-- Non-cash payments, prescription dispensing, patient-linked transactions, inventory changes and other legacy mutations remain held pending review.
+## Implemented and tested with fictional records
+- Explicit active branch selection, verified staff enrollment, native Web Crypto PBKDF2-SHA256 password storage, role checks, session revocation/locking, throttling and fail-closed sign-in.
+- Transactional counter cash sales, FEFO pricing, no fake receipt, no default branch or automatically seeded accounts.
+- Physical stock receipt and audited batch correction, exact lot/branch/receipt and count checks, duplicate prevention, immutable journal (no invented supplier payments). Controlled stock and ambiguous legacy lots fail closed.
+- Verified licensed-pharmacist enrollment, recording existing-patient original prescriptions, partial and full non-controlled dispensing with FEFO and cash receipt, auditable cancellation. No medical AI, auto-prescribing, historic prescription re-dispensing, controlled-drug operations or electronic prescription payments.
+- Independently enrolled pharmacy-owned Paystack M-Pesa/card checkout; no app PIN or OTP, transactional reservation, provider-specific authoritative confirmation, verified signed webhook and idempotent receipt, reconciliation required when results are uncertain. Subscription fees and retail payments remain independent. Neither real credentials nor provider live activation are configured.
+- Current reports include only confirmed secure ledger transactions. Historic simulated receipts are not automatically recognized as revenue.
 
-## Before any real deployment
-1. Verify deployed source and D1 schema (metadata only), confirm a recoverable Time Travel bookmark and migration/rollback rehearsal on isolated data. Never reset or reseed the existing database.
-2. Validate full staff role matrix, clinical/controlled dispensing and traceability, inventory movements, audit retention, patient privacy obligations and secure owner enrollment; rotate legacy default credentials. Confirm hosting runtime limits and mobile browser rendering.
-3. Review merchant-specific live authorization, callback verification and accounting before enabling any non-cash method. Existing historical simulated transactions are not evidence of receipts.
-4. Issue a securely generated secret and explicitly enroll verified staff only after review. Keep the worker locked until these prerequisites are satisfied. The deployment workflow deliberately does not deploy.
+## Production database and recovery
+The production schema metadata was reviewed without reading records. It lacks five columns and two tables expected by the latest source. `0000_legacy_compatibility.sql` is ONLY for that exact missing-column legacy schema; it must never be blindly applied to existing upgraded/fresh databases. New installations use schemaStatements then 0001–0005. The synthetic compatibility test preserves the old sale and item, leaves historical invoice/VAT fields null, and enrolls nobody. Do not reseed any existing D1. Time Travel is seven days on the free plan: record a current bookmark immediately before changes, ensure a quiet maintenance window, and independently validate restorable backups. No restore, remote migration or production data copy was made during this review.
 
-## Reproduction (isolated only)
-- Node 24: npm ci, npm run lint, npm run build, npm run test:pharmacy.
-- node scripts/local-workerd-smoke.mjs runs synthetic fixtures in an isolated local Cloudflare runtime and checks login, role denial, held M-Pesa, transactional sale, idempotence, stock and the exclusion of historical simulated transactions.
-- The separate wrangler.isolated.toml uses a dummy database ID. Do not use remote operations on the live database.
-- Optional central billing fixture tests require a separate central gateway source. No provider credentials or live data are needed for the local D1 tests.
+## Before any real-data rollout
+1. Confirm whose legal licensed pharmacy owns the existing database, authorized processing/hosting and clinical privacy obligations (including cross-border safeguards; existing D1 metrics show Western Europe), and the correct owner email/staff identities. Each pharmacy and Hauzral QA need distinct D1 installations and secrets.
+2. Recheck schema migration compatibility and relevant indexes, capture an immediate recovery point, then apply additive migration only. Do not delete or overwrite data; reconcile legacy inventory, prescription and receipts with approved staff.
+3. Provision the verified administrator using a privately entered strong new password (no legacy sample passwords, no credentials in chat or repo). Have the licensed responsible operator independently confirm pharmacist enrollment and clinical settings. The release gate remains locked until this.
+4. Confirm production Cloudflare reliability, authenticated browser flows and CPU quotas. Free D1 caps reads and writes; workers.dev is intended for non-business-critical applications. Avoid weakening password hashing to fit platform limits. Obtain any required upgrade separately.
+5. Enroll the pharmacy's own approved live Paystack merchant (not Hauzral's software subscription merchant), configure secure webhook secrets, verify actual merchant settlement, refund/reversal and authorized live checkout according to the provider. Keep digital payments unavailable until those checks pass.
+
+## Validation
+Node 24: npm ci; npm run lint; npm run build; npm run test:pharmacy; npm run test:cloudflare. All local tests use synthetic data; two optional central gateway tests require separate fixture source and skip if absent. The workerd retail fixture routes outbound fetch to a local fake provider and cannot verify real Paystack approval or cash settlement. CI deliberately verifies only and does not change production.

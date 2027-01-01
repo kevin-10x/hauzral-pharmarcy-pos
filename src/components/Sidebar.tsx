@@ -35,17 +35,15 @@ interface NavItem {
 }
 
 const navItems: NavItem[] = [
-  { label: 'Dashboard', path: '/', icon: LayoutDashboard },
+  { label: 'Dashboard', path: '/', icon: LayoutDashboard, roles: ['admin','manager'] },
   { label: 'POS', path: '/pos', icon: ShoppingCart },
   { label: 'Inventory', path: '/inventory', icon: Package },
-  { label: 'Customers', path: '/customers', icon: Users },
-  { label: 'Suppliers', path: '/suppliers', icon: Truck },
-  { label: 'Prescriptions', path: '/prescriptions', icon: FileText },
-  { label: 'Reports', path: '/reports', icon: BarChart3 },
-  { label: 'AI Assistant', path: '/ai-assistant', icon: Bot },
-  { label: 'Employees', path: '/employees', icon: UserCog, roles: ['admin', 'pharmacist'] },
+  { label: 'Customers', path: '/customers', icon: Users, roles: ['pharmacist'] },
+  { label: 'Suppliers', path: '/suppliers', icon: Truck, roles: ['admin','manager'] },
+  { label: 'Prescriptions', path: '/prescriptions', icon: FileText, roles: ['pharmacist'] },
+  { label: 'Reports', path: '/reports', icon: BarChart3, roles: ['admin','manager'] },
+  { label: 'Employees', path: '/employees', icon: UserCog, roles: ['admin'] },
   { label: 'Settings', path: '/settings', icon: Settings, roles: ['admin'] },
-  { label: 'Notifications', path: '/notifications', icon: Bell },
 ]
 
 export default function Sidebar({ collapsed, onToggle }: SidebarProps) {
@@ -65,8 +63,7 @@ export default function Sidebar({ collapsed, onToggle }: SidebarProps) {
       }
     }
     fetchAlertSummary()
-    const interval = setInterval(fetchAlertSummary, 30000)
-    return () => clearInterval(interval)
+    // Refresh on navigation, not via unbounded background polling on a free D1 account.
   }, [])
 
   const handleLogout = () => {

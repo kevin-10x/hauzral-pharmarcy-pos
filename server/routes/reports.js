@@ -29,13 +29,13 @@ export async function reportRoutes(request, env, path, db) {
       first(
         db,
         `SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total
-         FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) = ?`,
+         FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) = ?`,
         [today]
       ),
       first(
         db,
         `SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total
-         FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL)`
+         FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales)`
       ),
       first(db, 'SELECT COUNT(*) as count FROM customers WHERE is_active = 1'),
       first(db, 'SELECT COUNT(*) as count FROM medicines WHERE is_active = 1'),
@@ -75,7 +75,7 @@ export async function reportRoutes(request, env, path, db) {
         `SELECT s.*, u.full_name as user_name
          FROM sales s
          LEFT JOIN users u ON u.id = s.user_id
-         WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL)
+         WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)
          ORDER BY s.created_at DESC
          LIMIT 5`
       ),
@@ -85,7 +85,7 @@ export async function reportRoutes(request, env, path, db) {
          FROM sale_items si
          JOIN medicines m ON m.id = si.medicine_id
          JOIN sales s ON s.id = si.sale_id
-         WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL)
+         WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)
          GROUP BY m.id
          ORDER BY total_sold DESC
          LIMIT 5`
@@ -145,7 +145,7 @@ export async function reportRoutes(request, env, path, db) {
       db,
       `SELECT DATE(created_at) as date, COUNT(*) as count, SUM(total_amount) as revenue, SUM(discount_amount) as discounts
        FROM sales
-       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) BETWEEN ? AND ?
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?
        GROUP BY DATE(created_at)
        ORDER BY date`,
       [startDate, endDate]
@@ -155,7 +155,7 @@ export async function reportRoutes(request, env, path, db) {
       db,
       `SELECT payment_method, COUNT(*) as count, SUM(amount_paid) as total
        FROM sales
-       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) BETWEEN ? AND ?
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?
        GROUP BY payment_method`,
       [startDate, endDate]
     );
@@ -165,7 +165,7 @@ export async function reportRoutes(request, env, path, db) {
       `SELECT u.full_name, COUNT(*) as count, SUM(s.total_amount) as revenue
        FROM sales s
        JOIN users u ON u.id = s.user_id
-       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(s.created_at) BETWEEN ? AND ?
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(s.created_at) BETWEEN ? AND ?
        GROUP BY s.user_id
        ORDER BY revenue DESC`,
       [startDate, endDate]
@@ -177,7 +177,7 @@ export async function reportRoutes(request, env, path, db) {
        FROM sale_items si
        JOIN medicines m ON m.id = si.medicine_id
        JOIN sales s ON s.id = si.sale_id
-       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(s.created_at) BETWEEN ? AND ?
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(s.created_at) BETWEEN ? AND ?
        GROUP BY m.id
        ORDER BY revenue DESC
        LIMIT 10`,
@@ -245,7 +245,7 @@ export async function reportRoutes(request, env, path, db) {
     const revenue = await first(
       db,
       `SELECT COALESCE(SUM(total_amount), 0) as total
-       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) BETWEEN ? AND ?`,
+       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?`,
       [startDate, endDate]
     );
 
@@ -255,7 +255,7 @@ export async function reportRoutes(request, env, path, db) {
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
        JOIN batches b ON b.id = si.batch_id
-       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(s.created_at) BETWEEN ? AND ?`,
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(s.created_at) BETWEEN ? AND ?`,
       [startDate, endDate]
     );
 
@@ -296,7 +296,7 @@ export async function reportRoutes(request, env, path, db) {
               SUM(amount_paid) as total_received,
               SUM(total_amount) as total_sales
        FROM sales
-       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) BETWEEN ? AND ?
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?
        GROUP BY payment_method`,
       [startDate, endDate]
     );
@@ -304,7 +304,7 @@ export async function reportRoutes(request, env, path, db) {
     const total = await first(
       db,
       `SELECT COALESCE(SUM(amount_paid), 0) as total
-       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) BETWEEN ? AND ?`,
+       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?`,
       [startDate, endDate]
     );
 
@@ -335,7 +335,7 @@ export async function reportRoutes(request, env, path, db) {
        JOIN sales s ON s.id = si.sale_id
        JOIN medicines m ON m.id = si.medicine_id
        LEFT JOIN batches b ON b.id = si.batch_id
-       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL)
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)
          AND DATE(s.created_at) BETWEEN ? AND ?${branchClause}
        GROUP BY m.id
        ORDER BY profit DESC`,
@@ -352,7 +352,7 @@ export async function reportRoutes(request, env, path, db) {
        JOIN sales s ON s.id = si.sale_id
        JOIN batches b ON b.id = si.batch_id
        JOIN medicines m ON m.id = si.medicine_id
-       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL)
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)
          AND DATE(s.created_at) BETWEEN ? AND ?${branchClause}
        GROUP BY b.id
        ORDER BY profit DESC`,
@@ -377,7 +377,7 @@ export async function reportRoutes(request, env, path, db) {
                 SELECT SUM(si.quantity) FROM sale_items si
                 JOIN sales s ON s.id = si.sale_id
                 WHERE si.medicine_id = m.id
-                  AND s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL)
+                  AND s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)
                   AND s.created_at >= date('now', '-30 days')
               ), 0) AS sold_last_30_days
        FROM medicines m
@@ -428,7 +428,7 @@ export async function reportRoutes(request, env, path, db) {
                         SUM(si.subtotal - si.quantity * b.purchase_price) profit
                  FROM sale_items si JOIN sales s ON s.id=si.sale_id
                  JOIN medicines m ON m.id=si.medicine_id LEFT JOIN batches b ON b.id=si.batch_id
-                 WHERE s.status='completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL)`;
+                 WHERE s.status='completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)`;
       const params = [];
       if (startDate) { sql += ' AND DATE(s.created_at)>=?'; params.push(startDate); }
       if (endDate) { sql += ' AND DATE(s.created_at)<=?'; params.push(endDate); }
@@ -439,7 +439,7 @@ export async function reportRoutes(request, env, path, db) {
     } else {
       let sql = `SELECT s.id, s.created_at, s.total_amount,
                         s.payment_method, s.status, s.branch_id
-                 FROM sales s WHERE s.status='completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL)`;
+                 FROM sales s WHERE s.status='completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)`;
       const params = [];
       if (startDate) { sql += ' AND DATE(s.created_at)>=?'; params.push(startDate); }
       if (endDate) { sql += ' AND DATE(s.created_at)<=?'; params.push(endDate); }

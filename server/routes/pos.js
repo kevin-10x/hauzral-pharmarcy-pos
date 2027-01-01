@@ -58,7 +58,7 @@ export async function posRoutes(request, env, path, db) {
       db,
       `SELECT COALESCE(SUM(total_amount), 0) AS total
        FROM sales
-       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND user_id = ?
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND user_id = ?
          AND payment_method = 'cash'
          AND created_at >= ?`,
       [authUser.id, shift.opened_at]
@@ -106,7 +106,7 @@ export async function posRoutes(request, env, path, db) {
               COALESCE(SUM(total_amount), 0) AS sales_total,
               COALESCE(SUM(amount_paid), 0) AS amount_received
        FROM sales
-       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) = ?${branchClause}
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) = ?${branchClause}
        GROUP BY payment_method
        ORDER BY payment_method`,
       params
@@ -117,7 +117,7 @@ export async function posRoutes(request, env, path, db) {
               COALESCE(SUM(discount_amount), 0) AS discounts,
               COALESCE(SUM(vat_amount), 0) AS vat
        FROM sales
-       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) = ?${branchClause}`,
+       WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) = ?${branchClause}`,
       params
     );
     const shifts = await all(
@@ -140,7 +140,7 @@ export async function posRoutes(request, env, path, db) {
     const endDate = searchParams.get('end_date');
     const userId = searchParams.get('user_id');
 
-    let where = "WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL)";
+    let where = "WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales)";
     const params = [];
 
     if (startDate) {
@@ -180,13 +180,13 @@ export async function posRoutes(request, env, path, db) {
     const totalSales = await first(
       db,
       `SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total, COALESCE(SUM(discount_amount), 0) as discounts, COALESCE(SUM(vat_amount), 0) as taxes
-       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) = ?`,
+       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) = ?`,
       [today]
     );
     const paymentBreakdown = await all(
       db,
       `SELECT payment_method, COUNT(*) as count, SUM(total_amount) as total
-       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) = ?
+       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) = ?
        GROUP BY payment_method`,
       [today]
     );
@@ -195,7 +195,7 @@ export async function posRoutes(request, env, path, db) {
       `SELECT COALESCE(SUM(si.quantity), 0) as count
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
-       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(s.created_at) = ?`,
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(s.created_at) = ?`,
       [today]
     );
 
@@ -220,7 +220,7 @@ export async function posRoutes(request, env, path, db) {
     const revenue = await first(
       db,
       `SELECT COALESCE(SUM(total_amount), 0) as total
-       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(created_at) BETWEEN ? AND ?`,
+       FROM sales WHERE status = 'completed' AND id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(created_at) BETWEEN ? AND ?`,
       [startDate, endDate]
     );
     const cost = await first(
@@ -229,7 +229,7 @@ export async function posRoutes(request, env, path, db) {
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
        JOIN batches b ON b.id = si.batch_id
-       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_cash_intents WHERE sale_id IS NOT NULL) AND DATE(s.created_at) BETWEEN ? AND ?`,
+       WHERE s.status = 'completed' AND s.id IN (SELECT sale_id FROM pharmacy_verified_sales) AND DATE(s.created_at) BETWEEN ? AND ?`,
       [startDate, endDate]
     );
 

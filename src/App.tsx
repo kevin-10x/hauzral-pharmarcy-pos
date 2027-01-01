@@ -14,7 +14,7 @@ import Settings from './pages/Settings'
 import Notifications from './pages/Notifications'
 import Layout from './components/Layout'
 
-function ProtectedRoute({ children, adminOnly = false }: { children: React.ReactNode; adminOnly?: boolean }) {
+function ProtectedRoute({ children, roles }: { children: React.ReactNode; roles?: string[] }) {
   const { user, isLoading } = useAuth()
 
   if (isLoading) {
@@ -29,8 +29,8 @@ function ProtectedRoute({ children, adminOnly = false }: { children: React.React
     return <Navigate to="/login" replace />
   }
 
-  if (adminOnly && user.role !== 'admin') {
-    return <Navigate to="/" replace />
+  if (roles && !roles.includes(user.role)) {
+    return <Navigate to="/pos" replace />
   }
 
   return <>{children}</>
@@ -40,6 +40,7 @@ export default function App() {
   return (
     <Routes>
       <Route path="/login" element={<Login />} />
+      <Route path="/payment-return" element={<main className="min-h-screen grid place-items-center bg-slate-100 p-6"><div className="max-w-md rounded-xl bg-white p-6 shadow"><h1 className="text-xl font-bold">Return to the pharmacy cashier</h1><p className="mt-3">Checkout authorization does not confirm a completed sale. The cashier must verify the payment with Paystack. Do not initiate another charge.</p></div></main>} />
       <Route
         path="/pos"
         element={
@@ -55,17 +56,17 @@ export default function App() {
           </ProtectedRoute>
         }
       >
-        <Route path="/" element={<Dashboard />} />
+        <Route path="/" element={<ProtectedRoute roles={['admin', 'manager']}><Dashboard /></ProtectedRoute>} />
         <Route path="/inventory" element={<Inventory />} />
         <Route path="/medicines" element={<Inventory />} />
-        <Route path="/customers" element={<Customers />} />
-        <Route path="/suppliers" element={<Suppliers />} />
-        <Route path="/prescriptions" element={<Prescriptions />} />
-        <Route path="/reports" element={<Reports />} />
-        <Route path="/ai-assistant" element={<AIAssistant />} />
-        <Route path="/employees" element={<Employees />} />
-        <Route path="/settings" element={<Settings />} />
-        <Route path="/notifications" element={<Notifications />} />
+        <Route path="/customers" element={<ProtectedRoute roles={['pharmacist']}><Customers /></ProtectedRoute>} />
+        <Route path="/suppliers" element={<ProtectedRoute roles={['admin', 'manager']}><Suppliers /></ProtectedRoute>} />
+        <Route path="/prescriptions" element={<ProtectedRoute roles={['pharmacist']}><Prescriptions /></ProtectedRoute>} />
+        <Route path="/reports" element={<ProtectedRoute roles={['admin', 'manager']}><Reports /></ProtectedRoute>} />
+        <Route path="/ai-assistant" element={<Navigate to="/pos" replace />} />
+        <Route path="/employees" element={<ProtectedRoute roles={['admin']}><Employees /></ProtectedRoute>} />
+        <Route path="/settings" element={<ProtectedRoute roles={['admin']}><Settings /></ProtectedRoute>} />
+        <Route path="/notifications" element={<Navigate to="/pos" replace />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

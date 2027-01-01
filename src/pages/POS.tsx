@@ -33,6 +33,7 @@ import type { Medicine, Customer, Prescription } from '../types'
 import { isMeaningfulAllergy, formatKSh } from '../utils/clinical'
 import toast from 'react-hot-toast'
 import POSNavigation from '../components/POSNavigation'
+import RetailCheckout from '../components/RetailCheckout'
 import StationLockScreen from '../components/StationLockScreen'
 
 interface CartItem {
@@ -112,6 +113,13 @@ export default function POS() {
   const location = useLocation()
 
   // Product search state
+  const [branches,setBranches]=useState<{id:number;name:string}[]>([])
+  const [branchId,setBranchId]=useState<number|null>(null)
+  useEffect(()=>{
+    get<{id:number;name:string}[]>('/pos/branches').then(list=>{
+      setBranches(list);if(list.length===1)setBranchId(list[0].id)
+    }).catch(()=>toast.error('Could not load active branches'))
+  },[])
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState<Medicine[]>([])
   const [searchLoading, setSearchLoading] = useState(false)
@@ -140,6 +148,8 @@ export default function POS() {
   const [discount, setDiscount] = useState(0)
   const [discountType, setDiscountType] = useState<'amount' | 'percent'>('amount')
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash')
+  const [retailAvailable,setRetailAvailable]=useState(false)
+  const [retailBlocking,setRetailBlocking]=useState(false)
   const [amountPaid, setAmountPaid] = useState('')
   const [processing, setProcessing] = useState(false)
   const [openShift, setOpenShift] = useState<{ id?: number; opening_float?: number } | null>(null)
@@ -335,24 +345,25 @@ export default function POS() {
 
   // Fetch medicines
   const fetchMedicines = useCallback(async (query: string, categoryId: string) => {
+    if(!branchId){setSearchResults([]);return}
     setSearchLoading(true)
     try {
-      const params = new URLSearchParams({ limit: '50' })
+      const params = new URLSearchParams({ limit: '50',branch_id:String(branchId) })
       if (categoryId) params.set('category_id', categoryId)
       if (query.trim()) params.set('search', query.trim())
-      const res = await get<{ medicines?: Medicine[] } | Medicine[]>(`/medicines?${params.toString()}`)
+      const res = await get<{ medicines?: Medicine[] } | Medicine[]>(`/pos/catalog?${params.toString()}`)
       setSearchResults(Array.isArray(res) ? res : res?.medicines || [])
     } catch {
       toast.error('Failed to search medicines')
     } finally {
       setSearchLoading(false)
     }
-  }, [])
+  }, [branchId])
 
   useEffect(() => {
     fetchMedicines(searchQuery, selectedCategory)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedCategory])
+  }, [selectedCategory,branchId])
 
   const handleSearch = (query: string) => {
     setSearchQuery(query)
@@ -364,7 +375,7 @@ export default function POS() {
 
   // Barcode Enter-to-add
   const handleSearchKeyDown = async (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') return
+    if (e.key !== 'Enter'||!branchId) return
     const q = searchQuery.trim()
     if (!q) return
     e.preventDefault()
@@ -387,7 +398,7 @@ export default function POS() {
 
     try {
       const res = await get<{ medicines?: Medicine[] } | Medicine[]>(
-        `/medicines?search=${encodeURIComponent(q)}&limit=10`
+        `/pos/catalog?branch_id=${branchId}&search=${encodeURIComponent(q)}&limit=10`
       )
       const list = Array.isArray(res) ? res : res?.medicines || []
       const exact = list.find((m) => m.barcode && m.barcode.toLowerCase() === q.toLowerCase())
@@ -537,19 +548,19 @@ export default function POS() {
   }, [total, paymentMethod])
 
   const showVerifiedReceipt=(res:any)=>{
-    if(res?.status!=='completed'||res?.payment_method!=='cash'||!Number.isInteger(res.id)||res.id<=0||
+    if(res?.status!=='completed'||!(res?.payment_method==='cash'||(['mpesa','card'].includes(res?.payment_method)&&res?.provider_verified===true&&!res?.reconciliation_required))||!Number.isInteger(res.id)||res.id<=0||
       typeof res.invoice_number!=='string'||typeof res.payment_reference!=='string'||
       !['subtotal','discount_amount','vat_amount','total_amount','amount_paid','change_amount'].every(k=>typeof res[k]==='number'&&Number.isFinite(res[k]))||
       !Array.isArray(res.items)||res.items.length===0) throw new Error('Receipt not verified. Check this same reference.')
     const snapshot:SaleResult={
       id:res.id,invoice_number:res.invoice_number,subtotal:res.subtotal,discount_amount:res.discount_amount,
       vat_amount:res.vat_amount,total:res.total_amount,amount_paid:res.amount_paid,change_amount:res.change_amount,
-      payment_method:'cash',payment_reference:res.payment_reference,
+      payment_method:res.payment_method,payment_reference:res.payment_reference,
       items:res.items.map((it:any)=>({medicine_name:it.brand_name||it.medicine_name,strength:it.strength||'',quantity:Number(it.quantity),unit_price:Number(it.unit_price),vat_rate:Number(it.vat_rate),subtotal:Number(it.subtotal)})),created_at:res.created_at
     }
     clearPending();setSaleResult(snapshot);setShowSaleModal(true);clearCart();setCashReceived(false)
     fetchMedicines(searchQuery,selectedCategory)
-    toast.success('Verified cash receipt '+snapshot.invoice_number)
+    toast.success('Verified receipt '+snapshot.invoice_number)
   }
   const checkPreviousSale=async()=>{
     if(!pendingRef)return
@@ -560,14 +571,16 @@ export default function POS() {
   }
   const completeSale = useCallback(async () => {
     if(processing)return
+    if(retailBlocking){toast.error('Recover the existing merchant checkout before starting a new sale.');return}
     if (cartItems.length === 0) { toast.error('Cart is empty'); return }
-    if(paymentMethod!=='cash'){toast.error('Only manual cash is available. No M-Pesa request was sent.');return}
+    if(!branchId){toast.error('Choose an active branch.');return}
+    if(paymentMethod!=='cash'){toast.error('Use the secure merchant payment panel. No payment confirmation is simulated.');return}
     if(customer||prescription){toast.error('Linked clinical/customer sales are held until dispensing safeguards are verified.');return}
     if(!cashReceived||!amountPaid||amountPaidNum<total){toast.error('Enter and confirm the physical cash received.');return}
     const payload={
       items:cartItems.map(item=>({medicine_id:item.medicine_id,quantity:item.quantity})),
       payment_method:'cash', discount:discountType==='percent'?Math.min(100,Math.max(0,discount)):discountAmount,
-      discount_type:discountType,amount_paid:amountPaidNum,expected_total:total,cash_received:true,branch_id:1
+      discount_type:discountType,amount_paid:amountPaidNum,expected_total:total,cash_received:true,branch_id:branchId
     }
     const fingerprint=JSON.stringify(payload)
     if(pendingRef&&!pendingSale.current){toast.error('Check the saved receipt reference before starting a new sale.');return}
@@ -585,7 +598,7 @@ export default function POS() {
       if(code===400||code===403||code===415)clearPending()
       toast.error(err instanceof Error?err.message:'Sale not confirmed. Check the existing reference.')
     }finally{setProcessing(false)}
-  },[cartItems,paymentMethod,customer,prescription,cashReceived,amountPaid,amountPaidNum,total,discountType,discount,discountAmount,pendingRef,pendingKey,processing,clearCart,fetchMedicines,searchQuery,selectedCategory])
+  },[cartItems,paymentMethod,customer,prescription,cashReceived,amountPaid,amountPaidNum,total,discountType,discount,discountAmount,pendingRef,pendingKey,processing,retailBlocking,branchId,clearCart,fetchMedicines,searchQuery,selectedCategory])
 
   // Keyboard shortcuts: F2 search, F4 hold, F8 pay, Esc close modals
   useEffect(() => {
@@ -623,7 +636,7 @@ export default function POS() {
     setShiftSubmitting(true)
     try {
       if (shiftModalMode === 'open') {
-        const shift = await post<any>('/pos/shift/open', { opening_float: amount, branch_id: 1 })
+        const shift = await post<any>('/pos/shift/open', { opening_float: amount, branch_id: branchId })
         setOpenShift(shift)
         toast.success('Cashier shift opened')
       } else {
@@ -719,10 +732,23 @@ export default function POS() {
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-slate-100">
       <POSNavigation />
+      {user&&<RetailCheckout key={user.id} userId={user.id} branchId={branchId} canManage={['admin','manager'].includes(user.role)}
+        method={paymentMethod} items={cartItems.map(item=>({medicine_id:item.medicine_id,quantity:item.quantity}))}
+        total={total} discount={discountType==='percent'?Math.min(100,Math.max(0,discount)):discountAmount} discountType={discountType}
+        linked={!!customer||!!prescription} cashPending={!!pendingRef} onReceipt={showVerifiedReceipt}
+        onAvailable={setRetailAvailable} onBlocking={setRetailBlocking}/>}
 
       <div className="flex min-h-0 flex-1 overflow-hidden print:hidden">
         {/* LEFT - Product Catalog */}
         <div className="flex flex-1 flex-col overflow-hidden">
+          {/* One physical location per checkout. Held and unresolved carts cannot move branches. */}
+          <div className="flex items-center gap-2 border-b bg-white px-4 py-2 text-sm text-slate-700">
+            <label htmlFor="pos-branch">Branch</label>
+            <select id="pos-branch" value={branchId??''} disabled={processing||retailBlocking||!!pendingRef||cartItems.length>0||heldSales.length>0} onChange={e=>setBranchId(e.target.value?Number(e.target.value):null)} className="rounded border px-2 py-1">
+              <option value="">Choose branch</option>{branches.map(b=><option value={b.id} key={b.id}>{b.name}</option>)}
+            </select>
+            <span className="text-xs">Only the next unexpired batch is shown. Refresh after selling that batch.</span>
+          </div>
           {/* Sub-header toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2.5">
             <div className="relative min-w-[240px] flex-1">
@@ -1361,8 +1387,8 @@ export default function POS() {
                     key={key}
                     type="button"
                     onClick={() => setPaymentMethod(key)}
-                    disabled={key !== 'cash'}
-                    title={key !== 'cash' ? 'Not connected; no payment confirmation is simulated' : 'Physical cash'}
+                    disabled={retailBlocking||!(key==='cash'||(retailAvailable&&['mpesa','card'].includes(key)))}
+                    title={key==='cash'?'Physical cash':retailAvailable&&['mpesa','card'].includes(key)?'Secure merchant checkout':'Not connected; no payment confirmation is simulated'}
                     className={`flex flex-col items-center gap-0.5 rounded-lg border p-1.5 text-[11px] font-medium transition disabled:opacity-45 disabled:cursor-not-allowed ${
                       paymentMethod === key
                         ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
@@ -1399,13 +1425,13 @@ export default function POS() {
                 </div>
               )}
 
-              <p className="text-xs text-slate-600">M-Pesa, card, insurance and credit are not connected. No payment prompt or confirmation is simulated. Clinical dispensing is held pending review.</p>
-              <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={cashReceived} onChange={e=>setCashReceived(e.target.checked)} /> Physical cash has been received.</label>
+              <p className="text-xs text-slate-600">{retailAvailable?'Use the merchant checkout panel for M-Pesa or card.':'M-Pesa and card are not connected.'} Insurance and credit are not enabled. No payment confirmation is simulated.</p>
+              {paymentMethod==='cash'&&<label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={cashReceived} onChange={e=>setCashReceived(e.target.checked)} /> Physical cash has been received.</label>}
               {pendingRef && <div className="rounded border border-amber-300 p-2 text-xs text-amber-900"><p>Unresolved receipt: {pendingRef}. Do not create a second sale.</p><button type="button" disabled={processing} onClick={checkPreviousSale} className="mt-2 underline">Check existing receipt</button></div>}
               <button
                 type="button"
                 onClick={completeSale}
-                disabled={processing || cartItems.length === 0 || !cashReceived}
+                disabled={processing || retailBlocking || paymentMethod!=='cash' || cartItems.length === 0 || !cashReceived}
                 className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 py-3 text-base font-bold text-white shadow-md shadow-emerald-600/20 transition hover:bg-emerald-700 active:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {processing ? (

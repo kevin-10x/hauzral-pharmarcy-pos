@@ -33,17 +33,15 @@ interface NavigationItem {
 }
 
 const navItems: NavigationItem[] = [
-  { label: 'Dashboard', path: '/', icon: LayoutDashboard },
+  { label: 'Dashboard', path: '/', icon: LayoutDashboard, roles: ['admin','manager'] },
   { label: 'POS Counter', path: '/pos', icon: ShoppingCart },
   { label: 'Inventory', path: '/inventory', icon: Package },
-  { label: 'Customers', path: '/customers', icon: Users },
-  { label: 'Prescriptions', path: '/prescriptions', icon: FileText },
-  { label: 'Suppliers', path: '/suppliers', icon: Truck },
-  { label: 'Reports', path: '/reports', icon: BarChart3 },
-  { label: 'AI Assistant', path: '/ai-assistant', icon: Bot },
-  { label: 'Employees', path: '/employees', icon: UserCog, roles: ['admin', 'manager', 'pharmacist'] },
-  { label: 'Notifications', path: '/notifications', icon: Bell },
-  { label: 'Settings', path: '/settings', icon: Settings, roles: ['admin', 'manager'] },
+  { label: 'Customers', path: '/customers', icon: Users, roles: ['pharmacist'] },
+  { label: 'Prescriptions', path: '/prescriptions', icon: FileText, roles: ['pharmacist'] },
+  { label: 'Suppliers', path: '/suppliers', icon: Truck, roles: ['admin','manager'] },
+  { label: 'Reports', path: '/reports', icon: BarChart3, roles: ['admin','manager'] },
+  { label: 'Employees', path: '/employees', icon: UserCog, roles: ['admin'] },
+  { label: 'Settings', path: '/settings', icon: Settings, roles: ['admin'] },
 ]
 
 interface LowStockItem {
@@ -132,12 +130,7 @@ export default function POSNavigation() {
           </div>
 
           <div className="hidden items-center gap-1 lg:flex">
-            {[
-              { label: 'Dashboard', path: '/' },
-              { label: 'Inventory', path: '/inventory' },
-              { label: 'Customers', path: '/customers' },
-              { label: 'Prescriptions', path: '/prescriptions' },
-            ].map(item => (
+            {visibleNavItems.filter(item => ['/', '/inventory','/customers','/prescriptions'].includes(item.path)).map(item => (
               <NavLink
                 key={item.path}
                 to={item.path}

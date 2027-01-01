@@ -34,7 +34,7 @@ export async function cashSale(request,c,s){
   const tender=money(b.amount_paid),expected=money(b.expected_total),discount=money(b.discount??b.discount_amount??0); const type=b.discount_type??'amount';
   if(tender===null||expected===null||discount===null||!['amount','percent'].includes(type)||(type==='percent'&&discount>10000))return json({error:'Invalid amount.'},400);
   if(discount>0&&!['admin','manager'].includes(s.role))return json({error:'Manager must approve a discount.'},403);
-  const branch=Number(b.branch_id??1);
+  const branch=Number(b.branch_id);
   if(!num(branch))return json({error:'Invalid branch.'},400);
   // FEFO allocation is server-owned. Ignore the browser's batch hint; combine duplicate medicine requests.
   const merged=new Map();
@@ -51,6 +51,10 @@ export async function cashSale(request,c,s){
     if(old.fingerprint!==fingerprint)return json({error:'This reference belongs to a different cart. Check the previous receipt.'},409);
     const r=await receipt(c,s,id);return r?json(r):json({error:'Checkout is pending; verify the existing reference.'},409);
   }
+  const retailTable=await row(c.db,"SELECT name FROM sqlite_schema WHERE type='table' AND name='pharmacy_retail_intents'");
+  if(retailTable&&await row(c.db,`SELECT id FROM pharmacy_retail_intents WHERE installation_id=? AND user_id=? AND
+      (status IN ('creating','pending','uncertain','paid_review') OR (status='completed' AND acknowledged_at IS NULL))`,[c.id,s.id]))
+    return json({error:'Resolve the existing merchant checkout before collecting cash.'},409);
   const br=await row(c.db,'SELECT id FROM branches WHERE id=? AND is_active=1',[branch]);
   if(!br)return json({error:'Branch unavailable.'},409);
   const lines=[];let subtotal=0;

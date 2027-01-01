@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { randomBytes,randomUUID } from 'node:crypto';
-import bcrypt from 'bcryptjs';
+import {hashPassword} from '../server/security/password.js';
 import { schemaStatements } from '../server/database/schema.js';
 import { adapter } from '../server/security/sqlite-adapter.js';
 import worker from '../server/worker.js';
-const migration=readFileSync(new URL('../migrations/0001_secure_installation.sql',import.meta.url),'utf8');
+const migration=['0001_secure_installation','0002_clinical','0003_inventory','0004_payments','0005_query_indexes'].map(n=>readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8')).join('\n');
 const password='synthetic-staff-test-passphrase';
-const pHash=bcrypt.hashSync(password,10);
+const pHash=await hashPassword(password);
 function fixture(id='pharmacy-test'){
   const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON');
   for(const s of schemaStatements)sql.exec(s);
@@ -123,4 +123,16 @@ test('a database failure mid-sale rolls back intent, stock, sale, and payment',a
     for(const t of ['pharmacy_cash_intents','pharmacy_cash_claims','sales','sale_items','payments','inventory_adjustments'])assert.equal(n(f.sql,t),0,t);
     assert.equal(f.sql.prepare('SELECT quantity FROM batches WHERE id=1').get().quantity,5);
   }finally{f.close()}
+});
+test('sale catalog requires explicit active branch, excludes clinical stock and displays the next FEFO lot price',async()=>{
+ const f=fixture();try{
+  const token=await f.login('cashier-test');
+  f.sql.exec("INSERT INTO branches(id,name,is_active) VALUES(2,'Another fictional branch',1); INSERT INTO batches(id,medicine_id,batch_number,quantity,initial_quantity,purchase_price,selling_price,expiry_date,branch_id,status) VALUES(3,1,'EARLIER',2,2,20,65,'2098-12-31',1,'active'),(4,1,'OTHER',7,7,20,80,'2099-01-01',2,'active');");
+  assert.equal((await f.req('/pos/catalog',{token})).status,400);
+  assert.equal((await f.req('/pos/branches',{token})).status,200);
+  const a=await (await f.req('/pos/catalog?branch_id=1',{token})).json();
+  assert.equal(a.medicines.length,1);assert.equal(a.medicines[0].unit_price,65);assert.equal(a.medicines[0].total_stock,2);
+  const b=await (await f.req('/pos/catalog?branch_id=2',{token})).json();
+  assert.equal(b.medicines[0].unit_price,80);assert.equal(b.medicines[0].total_stock,7);
+ }finally{f.close()}
 });

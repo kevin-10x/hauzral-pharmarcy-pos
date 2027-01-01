@@ -16,5 +16,6 @@ jobs:
       - run: npm run lint
       - run: npm run test:pharmacy
       - run: npm run build
+      - run: npm run test:cloudflare
       - name: Production deployment gate
         run: echo "Manual reviewed release required; no live database, secrets or Cloudflare routes changed by CI."

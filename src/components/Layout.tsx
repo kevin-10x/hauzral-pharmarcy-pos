@@ -64,7 +64,7 @@ export default function Layout() {
         }`}
       >
         <Header onToggleSidebar={handleToggleMobile} />
-        <div role="status" className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">Verified cash receipts only in current reports. Historical records require reconciliation. Clinical dispensing, other payment methods and unreviewed write workflows are held.</div>
+        <div role="status" className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">Reports include verified transactions only. Historical transactions require reconciliation. Staff, prescription and inventory workflows are restricted by role; electronic payments require a verified merchant.</div>
 
         <main className="p-4 lg:p-6">
           <Outlet />

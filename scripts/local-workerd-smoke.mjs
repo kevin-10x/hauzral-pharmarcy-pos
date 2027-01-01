@@ -4,14 +4,14 @@ import {build} from 'esbuild';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {schemaStatements} from '../server/database/schema.js';
-import bcrypt from 'bcryptjs';
+import {hashPassword} from '../server/security/password.js';
 const {outputFiles}=await build({entryPoints:['server/worker.js'],bundle:true,format:'esm',platform:'browser',target:'es2022',write:false});
 const mf=new Miniflare(convertV4MiniflareOptions({host:'127.0.0.1',port:0,modules:true,script:outputFiles[0].text,compatibilityDate:'2025-01-01',compatibilityFlags:['nodejs_compat'],d1Databases:{DB:'00000000-0000-4000-8000-000000000002'},bindings:{PHARMACY_MODE:'single-pharmacy-v1',PHARMACY_INSTALLATION_ID:'test-workerd',PHARMACY_SECURITY_KEY:randomBytes(32).toString('hex'),DEMO_MODE:'false'}}));
 try{
  const db=await mf.getD1Database('DB');
  await db.batch(schemaStatements.map(s=>db.prepare(s)));
  // Use the same SQL, splitting only complete statements at semicolon + newline, preserving trigger bodies.
- const migration=readFileSync(new URL('../migrations/0001_secure_installation.sql',import.meta.url),'utf8');
+ const migration=['0001_secure_installation','0002_clinical','0003_inventory','0004_payments','0005_query_indexes'].map(n=>readFileSync(new URL('../migrations/'+n+'.sql',import.meta.url),'utf8')).join('\n');
  let statements=[],acc='',inTrigger=false;
  for(const line of migration.split('\n')){
    if(!line.trim()||line.trim().startsWith('--'))continue;
@@ -21,7 +21,7 @@ try{
  }
  assert.equal(acc,'');
  await db.batch(statements.map(s=>db.prepare(s)));
- const pw='synthetic-workerd-local-passphrase',hash=bcrypt.hashSync(pw,10);
+ const pw='synthetic-workerd-local-passphrase',hash=await hashPassword(pw);
  await db.batch([
   db.prepare("INSERT INTO pharmacy_installation(singleton,installation_id,schema_version,enabled) VALUES(1,'test-workerd',1,1)"),
   db.prepare("INSERT INTO users(id,username,password,full_name,role,is_active) VALUES(1,'fixture-cashier',?,'Sample Cashier','cashier',1),(2,'fixture-admin',?,'Sample Owner','admin',1)").bind(hash,hash),

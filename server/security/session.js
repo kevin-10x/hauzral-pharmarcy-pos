@@ -1,4 +1,4 @@
-import bcrypt from 'bcryptjs';
+import {hashPassword, verifyPassword} from './password.js';
 import { json } from '../utils/d1.js';
 
 import { VERIFIED_SESSION } from './identity.js';
@@ -85,7 +85,8 @@ export async function authApi(request,c,path,s){
     if(!await limit(c,request,username.toLowerCase()))return json({error:'Too many attempts. Try again in 15 minutes.'},429);
     const u=await row(c.db,`SELECT u.* FROM users u JOIN pharmacy_staff_access a ON a.user_id=u.id
       WHERE u.username=? AND a.installation_id=? AND a.enabled=1 AND u.is_active=1`,[username,c.id]);
-    if(!u||!ROLES.has(u.role)||!/^\$2[aby]\$/.test(u.password||'')||!bcrypt.compareSync(body.password,u.password))return generic();
+    const valid=await verifyPassword(body.password,u&&ROLES.has(u.role)?u.password:null);
+    if(!u||!ROLES.has(u.role)||!valid)return generic();
     return issue(c,u);
   }
   if(m==='POST'&&segment==='forgot-password')return json({success:true,message:'Contact your pharmacy administrator to arrange a verified password reset.'});
@@ -103,7 +104,7 @@ export async function authApi(request,c,path,s){
     if(typeof b?.password!=='string'||new TextEncoder().encode(b.password).length>72)return generic();
     if(!await limit(c,request,s.username.toLowerCase()))return json({error:'Too many attempts.'},429);
     const u=await row(c.db,'SELECT * FROM users WHERE id=? AND is_active=1',[s.id]);
-    if(!u||!bcrypt.compareSync(b.password,u.password))return generic();
+    if(!await verifyPassword(b.password,u?.password))return generic();
     await write(c.db,'UPDATE pharmacy_sessions SET locked=0 WHERE token_hash=?',[s.hash]);
     return json({token:rawToken(request),user:safeUser(u),success:true});
   }
@@ -119,7 +120,7 @@ export async function authApi(request,c,path,s){
     if(s.role!=='admin')return denied();
     const b=await request.json().catch(()=>null); const username=cleanString(b?.username,80),name=cleanString(b?.full_name),role=b?.role;
     if(!/^[a-zA-Z0-9_.-]{3,80}$/.test(username)||!name||!ROLES.has(role)||!passwordOk(b?.password))return json({error:'Provide a unique username, name, valid role and password of at least 12 characters (maximum 72 bytes).'},400);
-    const password=bcrypt.hashSync(b.password,10),ts=now();
+    const password=await hashPassword(b.password),ts=now();
     try{await c.db.batch([
       stmt(c.db,'INSERT INTO users(username,password,full_name,role,email,phone,is_active,created_at) VALUES(?,?,?,?,?,?,1,?)',[username,password,name,role,cleanString(b.email)||null,cleanString(b.phone,32)||null,new Date().toISOString()]),
       stmt(c.db,'INSERT INTO pharmacy_staff_access(user_id,installation_id,enabled,enrolled_at) SELECT id,?,1,? FROM users WHERE username=?',[c.id,ts,username]),
@@ -140,7 +141,7 @@ export async function authApi(request,c,path,s){
     if(id===s.id&&(b.is_active===false||b.is_active===0||b.role&&b.role!=='admin'))return denied();
     if(b.password!==undefined&&!passwordOk(b.password))return json({error:'Password must be at least 12 characters (maximum 72 bytes).'},400);
     const active=b.is_active===undefined?u.is_active:Number(!!b.is_active),role=b.role??u.role;
-    const pwd=b.password?bcrypt.hashSync(b.password,10):u.password;
+    const pwd=b.password?await hashPassword(b.password):u.password;
     try{await c.db.batch([
       stmt(c.db,'UPDATE users SET full_name=?,role=?,is_active=?,email=?,phone=?,password=?,reset_token=NULL,reset_expires=NULL,pin=NULL,updated_at=? WHERE id=?',[cleanString(b.full_name)||u.full_name,role,active,b.email!==undefined?cleanString(b.email)||null:u.email,b.phone!==undefined?cleanString(b.phone,32)||null:u.phone,pwd,new Date().toISOString(),id]),
       stmt(c.db,'UPDATE pharmacy_staff_access SET enabled=? WHERE user_id=? AND installation_id=?',[active,id,c.id]),

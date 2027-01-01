@@ -34,4 +34,4 @@ jobs:
         run: npm run build
 
       - name: Isolated Cloudflare D1 smoke test
-        run: node scripts/local-workerd-smoke.mjs
+        run: npm run test:cloudflare

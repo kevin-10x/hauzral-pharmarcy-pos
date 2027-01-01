@@ -148,6 +148,9 @@ export interface PrescriptionItem {
 }
 
 export interface Prescription {
+  item_count?: number
+  clinical_verified?: boolean
+  valid_until?: string
   id: number
   customer_id: number
   customer_name: string

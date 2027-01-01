@@ -263,27 +263,10 @@ export default function Dashboard() {
     }
   }
 
-  // Handle Quick Reorder execute
-  const handleExecuteReorder = async () => {
-    if (!reorderItem) return
-    setReorderSubmitting(true)
-    try {
-      const res: any = await post('/inventory/quick-reorder', {
-        medicine_id: reorderItem.id,
-        quantity: reorderQuantity,
-        supplier_id: reorderItem.supplier_id,
-        purchase_price: reorderItem.purchase_price,
-      })
-
-      toast.success(res.message || `Replenished ${reorderQuantity} units of ${reorderItem.brand_name}`)
-      setReorderItem(null)
-      fetchDashboard(threshold)
-      refreshNotifications()
-    } catch (err: any) {
-      toast.error(err?.message || 'Failed to reorder stock')
-    } finally {
-      setReorderSubmitting(false)
-    }
+  // Reordering estimates are advisory. Record an actual stock delivery in Inventory once it arrives.
+  const handleExecuteReorder = () => {
+    setReorderItem(null)
+    navigate('/inventory')
   }
 
   // Filtered low stock items
@@ -382,7 +365,7 @@ export default function Dashboard() {
           {/* Admin Add Medicine Button */}
           {isAdminOrPharmacist && (
             <button
-              onClick={() => setShowAddMedicineModal(true)}
+              disabled title="Catalog creation requires review" onClick={() => setShowAddMedicineModal(true)}
               className="flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl shadow-md shadow-emerald-600/20 transition-all active:scale-[0.99]"
             >
               <Plus className="w-4 h-4" />
@@ -612,10 +595,10 @@ export default function Dashboard() {
                           </td>
 
                           <td className="py-3 px-4">
-                            <div className="font-semibold text-slate-800">{item.supplier_name || 'Phillips Pharmaceuticals'}</div>
+                            <div className="font-semibold text-slate-800">{item.supplier_name || 'Supplier not assigned'}</div>
                             <div className="text-[10px] text-slate-500 flex items-center gap-1">
                               <Truck className="w-3 h-3 text-slate-400" />
-                              {item.supplier_phone || '+254 700 888 999'}
+                              {item.supplier_phone || 'No contact on record'}
                             </div>
                           </td>
 
@@ -783,8 +766,8 @@ export default function Dashboard() {
                     <Truck className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="font-bold text-slate-900 text-base">Quick Restock Order</h3>
-                    <p className="text-xs text-slate-500">Replenish stock for this depleted medication</p>
+                    <h3 className="font-bold text-slate-900 text-base">Stock Reorder Estimate</h3>
+                    <p className="text-xs text-slate-500">Advisory estimate only — contact the supplier separately</p>
                   </div>
                 </div>
                 <button onClick={() => setReorderItem(null)} className="p-1 rounded-lg hover:bg-slate-100 text-slate-400">
@@ -803,7 +786,7 @@ export default function Dashboard() {
                 </div>
                 <div className="flex justify-between text-xs">
                   <span className="text-slate-500">Supplier:</span>
-                  <span className="font-semibold text-slate-800">{reorderItem.supplier_name || 'Cosmos Pharmaceuticals'}</span>
+                  <span className="font-semibold text-slate-800">{reorderItem.supplier_name || 'Supplier not assigned'}</span>
                 </div>
                 <div className="flex justify-between text-xs">
                   <span className="text-slate-500">Unit Purchase Cost:</span>
@@ -835,7 +818,7 @@ export default function Dashboard() {
                 </div>
 
                 <div className="flex justify-between items-center p-3 rounded-xl bg-emerald-50 border border-emerald-200">
-                  <span className="text-xs font-semibold text-emerald-800">Total Purchase Commitment:</span>
+                  <span className="text-xs font-semibold text-emerald-800">Estimated Purchase Cost:</span>
                   <span className="text-sm font-extrabold text-emerald-900">
                     {formatKSh(reorderQuantity * (reorderItem.purchase_price || reorderItem.unit_price * 0.65))}
                   </span>
@@ -861,7 +844,7 @@ export default function Dashboard() {
                   ) : (
                     <>
                       <Check className="w-4 h-4" />
-                      <span>Confirm Restock</span>
+                      <span>Open Inventory</span>
                     </>
                   )}
                 </button>

@@ -11,7 +11,8 @@
     "lint": "tsc --noEmit",
     "stage:pharmacy": "node staging/pharmacy/server.mjs",
     "stage:seed": "node staging/pharmacy/seed.mjs",
-    "test:pharmacy": "node --experimental-strip-types --test tests/billing.test.mjs tests/pharmacy-stage.test.mjs tests/pharmacy-central-stage.test.mjs tests/pharmacy-popup.test.mjs tests/pharmacy-retail-mpesa.test.mjs"
+    "test:pharmacy": "node --experimental-strip-types --test tests/billing.test.mjs tests/pharmacy-stage.test.mjs tests/pharmacy-central-stage.test.mjs tests/pharmacy-popup.test.mjs tests/pharmacy-retail-mpesa.test.mjs tests/pharmacy-clinical.test.mjs tests/pharmacy-payment-live.test.mjs",
+    "test:cloudflare": "node scripts/legacy-schema-smoke.mjs && node scripts/local-workerd-smoke.mjs && node scripts/local-inventory-workerd.mjs && node scripts/local-clinical-smoke.mjs && node scripts/retail-workerd-smoke.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
